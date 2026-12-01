@@ -1,0 +1,7 @@
+Polices utilisées par FOX, servies par ce site (aucune requête vers un service externe) :
+
+- Manrope 5.3.0 (paquet @fontsource/manrope) — SIL Open Font License 1.1 — voir Manrope-OFL-1.1.txt
+- JetBrains Mono 5.3.0 (paquet @fontsource/jetbrains-mono) — SIL Open Font License 1.1 — voir JetBrainsMono-OFL-1.1.txt
+
+La licence OFL autorise l'usage, la copie et l'inclusion dans un site, y compris commercial. Elle interdit seulement de
+vendre la police seule. Ces textes doivent rester fournis avec les polices.
