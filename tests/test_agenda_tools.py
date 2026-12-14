@@ -165,7 +165,7 @@ def groq(agent, monkeypatch):
             raise item
         return item
 
-    monkeypatch.setattr(agent.httpx, "post", post)
+    monkeypatch.setattr(agent.transport.httpx, "post", post)
     monkeypatch.setattr(agent, "GROQ_API_KEY", "cle-groq-de-test")
     return state
 

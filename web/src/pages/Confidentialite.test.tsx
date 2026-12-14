@@ -7,7 +7,7 @@ import { AuthProvider } from "../auth/AuthContext";
 import { AppRoutes } from "../App";
 import { mockApi, USER, type Handler } from "../test/mockApi";
 
-const NOTICE = "Les niveaux sont enregistrés mais pas encore appliqués. L'application arrive avec la phase 1c.";
+const NOTICE = "Les niveaux sont enregistrés mais pas encore appliqués. L'application arrive avec la phase 1d.";
 
 function settings(over: Record<string, unknown> = {}) {
   return {
@@ -36,7 +36,7 @@ const INFO = {
     { id: "groq", label: "Groq", kind: "llm", retention: "Des journaux techniques peuvent être conservés jusqu'à 30 jours.", available: true },
   ],
   declared: { gemini_tier: "free", groq_zdr: false, note: "Ces garanties sont celles déclarées dans la configuration de ce serveur par son administrateur." },
-  tracking: { active: false, notice: "Le suivi des envois commence avec la phase 1c. Les envois ne sont pas encore tracés." },
+  tracking: { active: true, notice: "Chaque envoi à un fournisseur est noté ici : qui, quelles catégories de données, quand. Jamais le contenu." },
   categories: [{ id: "texte_libre", label: "Ce que tu écris ou dis" }, { id: "fichier", label: "Contenu des fichiers joints" }],
 };
 
@@ -175,17 +175,18 @@ describe("Carte Confidentialité (Réglages)", () => {
 });
 
 describe("Page Confidentialité", () => {
-  it("présente les niveaux, les fournisseurs, le bandeau et le suivi prévu en 1c", async () => {
+  it("présente les niveaux, les fournisseurs, le bandeau et le suivi des envois", async () => {
     open("/confidentialite");
     expect(await screen.findByRole("heading", { name: "Confidentialité", level: 1 })).toBeInTheDocument();
-    expect(screen.getByRole("note", { name: "État des protections" })).toHaveTextContent("phase 1c");
+    expect(screen.getByRole("note", { name: "État des protections" })).toHaveTextContent("phase 1d");
     expect(await screen.findByRole("heading", { name: "Strict (pas encore actif)" })).toBeInTheDocument();
     expect(screen.getByText("Votre niveau")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Gemini (Google)" })).toBeInTheDocument();
     expect(screen.getByText("Non disponible pour votre compte")).toBeInTheDocument();
     expect(screen.getByText("Disponible pour votre compte")).toBeInTheDocument();
     expect(screen.getByText(/Des journaux techniques peuvent être conservés jusqu'à 30 jours/)).toBeInTheDocument();
-    expect(screen.getByText(/Le suivi des envois commence avec la phase 1c/)).toBeInTheDocument();
+    expect(screen.getByText(/Chaque envoi à un fournisseur est noté ici/)).toBeInTheDocument();
+    expect(screen.getByText("Suivi actif")).toBeInTheDocument();
     expect(screen.getByText(/garanties sont celles déclarées/)).toBeInTheDocument();
     expect(within(screen.getByRole("main")).getAllByRole("link", { name: "Vie privée" })[0]).toHaveAttribute("href", "/prive");
   });

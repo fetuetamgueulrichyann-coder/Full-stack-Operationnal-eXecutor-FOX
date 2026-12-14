@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 import { describeError } from "../api/errors";
-import type { ChatsResponse, ChatSummary, HistoryMessage, MessageResponse, PendingAction } from "../api/types";
+import type { ChatsResponse, ChatSummary, GrantRequest, HistoryMessage, MessageResponse, PendingAction } from "../api/types";
 import { AttachmentTray, BubbleFiles, toBubbleFile, type BubbleFile } from "../components/AttachmentTray";
 import { CameraDialog } from "../components/CameraDialog";
+import { GrantCard } from "../components/GrantCard";
 import { Icon } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
 import { useDictation } from "../lib/dictation";
@@ -12,6 +13,7 @@ import { parseConfirmation } from "../lib/confirmation";
 import { ACCEPT, canUseWebcam, hasTouchCamera } from "../lib/attachments";
 import { useAttachments } from "../lib/useAttachments";
 import { useVoice } from "../lib/voice";
+import { grantRequestFrom } from "../lib/grants";
 import logo from "../assets/fox-logo.png";
 
 const REPLY_TIMEOUT_MS = 60_000; // le serveur coupe à 120 s ; on abandonne avant
@@ -29,6 +31,13 @@ interface Bubble {
   text: string;
   files?: BubbleFile[];
   actions?: ChatAction[];
+  masked?: number; // anciens échanges non partagés avec le fournisseur
+}
+
+/** Message d'erreur affichable ; le niveau Strict dit comment en sortir. */
+function withStrictHint(e: unknown): string {
+  const message = describeError(e);
+  return e instanceof ApiError && e.code === "privacy_blocked" ? `${message} Vous pouvez changer de niveau dans Confidentialité.` : message;
 }
 
 let localId = 0;
@@ -54,6 +63,8 @@ export function Chat() {
   const [error, setError] = useState("");
   const [lastText, setLastText] = useState("");
   const [lastFiles, setLastFiles] = useState<BubbleFile[]>([]);
+  const [grantRequest, setGrantRequest] = useState<GrantRequest | null>(null);
+  const heldFiles = useRef<string[]>([]);
   const attach = useAttachments();
   const fileInput = useRef<HTMLInputElement | null>(null);
   const photoInput = useRef<HTMLInputElement | null>(null);
@@ -256,6 +267,44 @@ export function Chat() {
     }
   }
 
+  /** Affiche la réponse du serveur (message normal ou message repris après une autorisation). */
+  async function showReply(data: MessageResponse, sentFiles: BubbleFile[], userBubbleId: string | null) {
+    setPrivateMode(data.private);
+    if (data.chat_id !== null) setActiveId(data.chat_id);
+    if (data.private && sentFiles.length > 0) {
+      // Mode privé : le serveur n'a rien gardé, les fichiers de la bulle ne sont plus téléchargeables.
+      setBubbles((current) => current.map((b) => (userBubbleId !== null && b.id === userBubbleId ? { ...b, files: b.files?.map((f) => ({ ...f, id: undefined })) } : b)));
+    }
+    const bubbleId = nextId();
+    setBubbles((current) => [
+      ...current,
+      {
+        id: bubbleId,
+        role: "assistant",
+        text: data.reply,
+        files: data.files?.length ? data.files.map(toBubbleFile) : undefined,
+        actions: data.pending.map((p) => ({ ...p, state: "open" as const })),
+        masked: data.history_masked && data.history_masked > 0 ? data.history_masked : undefined,
+      },
+    ]);
+    setLastText("");
+    setLastFiles([]);
+    void refreshChats().catch(() => undefined);
+    if (voiceModeRef.current) {
+      // Conversation orale : FOX répond à voix haute, puis écoute de nouveau.
+      // Une seule action en attente : il la lit en entier et attend un « oui » ou un « non » à voix haute.
+      const single = data.pending.length === 1 ? data.pending[0] : null;
+      const spoken = single
+        ? `${data.reply} ${single.summary}. Dites oui pour confirmer, ou non pour annuler.`
+        : data.reply;
+      const finished = await voice.play(spoken);
+      if (finished && voiceModeRef.current && (data.pending.length === 0 || single)) {
+        if (single) awaiting.current = { bubbleId, actionId: single.id };
+        dictation.start();
+      }
+    }
+  }
+
   async function send(message: string, sentFiles: BubbleFile[] = []) {
     const clean = message.trim();
     if ((!clean && sentFiles.length === 0) || sending) return;
@@ -278,48 +327,51 @@ export function Chat() {
       if (voiceModeRef.current) body.voice = true; // FOX répond court, fait pour être dit à voix haute
       if (activeId !== null && !privateMode) body.chat_id = activeId;
       const data = await api<MessageResponse>("/message", { method: "POST", body, signal: controller.signal });
-      setPrivateMode(data.private);
-      if (data.chat_id !== null) setActiveId(data.chat_id);
-      if (data.private && sentFiles.length > 0) {
-        // Mode privé : le serveur n'a rien gardé, les fichiers de la bulle ne sont plus téléchargeables.
-        setBubbles((current) => current.map((b) => (b.id === userBubbleId ? { ...b, files: b.files?.map((f) => ({ ...f, id: undefined })) } : b)));
-      }
-      const bubbleId = nextId();
-      setBubbles((current) => [
-        ...current,
-        {
-          id: bubbleId,
-          role: "assistant",
-          text: data.reply,
-          files: data.files?.length ? data.files.map(toBubbleFile) : undefined,
-          actions: data.pending.map((p) => ({ ...p, state: "open" as const })),
-        },
-      ]);
-      setLastText("");
-      setLastFiles([]);
-      void refreshChats().catch(() => undefined);
-      if (voiceModeRef.current) {
-        // Conversation orale : FOX répond à voix haute, puis écoute de nouveau.
-        // Une seule action en attente : il la lit en entier et attend un « oui » ou un « non » à voix haute.
-        const single = data.pending.length === 1 ? data.pending[0] : null;
-        const spoken = single
-          ? `${data.reply} ${single.summary}. Dites oui pour confirmer, ou non pour annuler.`
-          : data.reply;
-        const finished = await voice.play(spoken);
-        if (finished && voiceModeRef.current && (data.pending.length === 0 || single)) {
-          if (single) awaiting.current = { bubbleId, actionId: single.id };
-          dictation.start();
-        }
-      }
+      await showReply(data, sentFiles, userBubbleId);
     } catch (e) {
-      // Le message a peut-être été traité : on garde le texte pour « Réessayer » sans le perdre.
-      setError(describeError(e));
+      const request = grantRequestFrom(e);
+      if (request) {
+        // Rien n'est parti : FOX attend votre autorisation (le message reste affiché, rien n'est perdu).
+        heldFiles.current = sentFiles.flatMap((f) => (f.id ? [f.id] : []));
+        setGrantRequest(request);
+      } else {
+        // Le message a peut-être été traité : on garde le texte pour « Réessayer » sans le perdre.
+        setError(withStrictHint(e));
+      }
     } finally {
       window.clearTimeout(abort);
       window.clearTimeout(slowTimer);
       setSending(false);
       setSlow(false);
     }
+  }
+
+  /** Les autorisations sont données : le serveur reprend le message retenu (en mode privé, le texte est renvoyé d'ici). */
+  async function resumeHeld(request: GrantRequest) {
+    setGrantRequest(null);
+    setError("");
+    setSending(true);
+    try {
+      const body = request.contentKept ? {} : { text: lastText, files: heldFiles.current, voice: voiceModeRef.current };
+      const data = await api<MessageResponse>(`/privacy/held/${request.operation_id}/resume`, { method: "POST", body });
+      await showReply(data, lastFiles, null);
+      setLastText("");
+      setLastFiles([]);
+    } catch (e) {
+      const again = grantRequestFrom(e);
+      if (again) setGrantRequest(again);
+      else setError(withStrictHint(e));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function cancelHeld() {
+    setGrantRequest(null);
+    setText(lastText); // le message annulé revient dans le champ : rien n'est perdu, rien n'est envoyé
+    setLastText("");
+    setLastFiles([]);
+    setBubbles((current) => (current.length && current[current.length - 1].role === "user" ? current.slice(0, -1) : current));
   }
 
   async function decide(bubbleId: string, actionId: string, accept: boolean, spoken = false) {
@@ -477,6 +529,11 @@ export function Chat() {
                 <div className="assistant-body">
                   <div className="bubble-text"><Markdown text={bubble.text} /></div>
                   {bubble.files && <BubbleFiles files={bubble.files} />}
+                  {bubble.masked ? (
+                    <span className="muted small-text" role="note">
+                      {bubble.masked === 1 ? "1 ancien échange n'a pas été partagé" : `${bubble.masked} anciens échanges n'ont pas été partagés`} avec le fournisseur (autorisation manquante).
+                    </span>
+                  ) : null}
                   {voiceEnabled && bubble.text && (
                     <button
                       type="button"
@@ -509,6 +566,27 @@ export function Chat() {
           )}
           <div ref={endRef} />
         </div>
+
+        {voice.grantRequest && (
+          <GrantCard
+            request={voice.grantRequest}
+            chatId={privateMode ? null : activeId}
+            kind="voice"
+            onAuthorized={() => { voice.clearGrantRequest(); setError("Autorisation enregistrée : appuyez de nouveau sur « Écouter »."); }}
+            onCancelled={voice.clearGrantRequest}
+          />
+        )}
+
+        {grantRequest && (
+          <GrantCard
+            request={grantRequest}
+            fileIds={heldFiles.current}
+            chatId={privateMode ? null : activeId}
+            kind="message"
+            onAuthorized={(r) => resumeHeld(r)}
+            onCancelled={cancelHeld}
+          />
+        )}
 
         {error && (
           <div className="banner-error inline" role="alert">

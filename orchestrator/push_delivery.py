@@ -14,6 +14,7 @@ from datetime import datetime
 
 import agenda
 import db
+import privacy
 import privacy_store
 import push_store
 import tools
@@ -72,6 +73,8 @@ def deliver(user_id, payload, sender=None):
             sender(subscription, payload)
         except webpush.Gone:
             push_store.forget(subscription["endpoint"])
+        except webpush.Blocked:
+            log.warning("envoi push bloqué (PRIVACY_BLOCK_ALL=1) : l'abonnement n'est pas pénalisé")
         except webpush.PushError as exc:
             log.warning("envoi refusé : %s", exc)
             push_store.mark_failed(subscription["endpoint"])
@@ -83,6 +86,8 @@ def deliver(user_id, payload, sender=None):
 
 def run_once(sender=None):
     """Un passage : réclame les rappels dus et les envoie. Renvoie le nombre de rappels traités."""
+    if privacy.block_all():  # rien n'est réclamé : les rappels restent dus et partiront quand l'interrupteur sera levé
+        return 0
     handled = 0
     for reminder in db.claim_due_event_reminders(agenda.REMIND_MINUTES, channel="push"):
         deliver(reminder["user_id"], event_payload(reminder, detail_for(reminder["user_id"])), sender)

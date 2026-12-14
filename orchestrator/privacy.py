@@ -31,6 +31,8 @@ NOTIFICATION_DETAILS = ("discret", "complet")
 MAX_CONVERSATION_GRANT = timedelta(hours=12)
 MESSAGE_GRANT_TTL = timedelta(minutes=10)
 HELD_MESSAGE_TTL = timedelta(minutes=10)
+HELD_PROCESSING_LEASE = timedelta(minutes=5)  # une reprise « en cours » non renouvelée depuis ce délai est considérée comme interrompue
+HELD_LEASE_RENEW = timedelta(minutes=1)  # un traitement vivant renouvelle son bail à cette cadence
 
 ALLOWED, NEEDS_GRANT, BLOCKED = "allowed", "needs_grant", "blocked"
 
@@ -57,8 +59,9 @@ LEVEL_INFO = {
     },
     STRICT: {
         "label": "Strict",
-        "summary": "Quand ce niveau sera appliqué : plus rien ne partira chez un fournisseur externe ; FOX ne "
-                   "répondra qu'avec ses règles locales.",
+        "summary": "Quand ce niveau sera appliqué : plus rien ne partira chez un fournisseur externe. FOX ne répondra "
+                   "donc plus à tes messages, ne lira plus à voix haute et ne rédigera plus de courrier ; les pages "
+                   "Agenda, Tâches, Devis et Comptabilité continuent de fonctionner, car elles n'utilisent aucun fournisseur.",
     },
 }
 
@@ -124,15 +127,48 @@ def covered(level, categories, grants, consented=True):
     return tuple(missing), tuple(blocked)
 
 
-def history_included(level, classes, grants, consented=True):
+def history_included(level, classes, grants, consented=True, file_ids=(), granted_files=()):
     """Un échange ancien peut-il être renvoyé à un fournisseur ? (sinon : remplacé par une note masquée)
 
-    Étiquette inconnue (None, ex. échange d'avant la confidentialité) : sensible dans toutes les catégories.
-    Rien n'est jamais supprimé : le masquage ne concerne que le contexte envoyé.
+    Étiquette inconnue (None, ex. échange d'avant la confidentialité) : sensible dans toutes les catégories ; « fichier »
+    ne compte que si l'échange a des fichiers joints. Une catégorie « fichier » exige que CHAQUE fichier joint ait son
+    autorisation (`granted_files`) ; étiquetée « fichier » sans fichier identifiable, elle n'est jamais couverte. Des fichiers joints exigent leurs
+    autorisations même si l'étiquette ne dit pas « fichier ». Rien n'est supprimé : le masquage ne concerne que le contexte envoyé.
     """
     wanted = DATA_CATEGORIES if classes is None else tuple(classes)
-    missing, blocked = covered(level, wanted, grants, consented)
-    return not missing and not blocked
+    missing, blocked = covered(level, [c for c in wanted if c != FICHIER], grants, consented)
+    if missing or blocked:
+        return False
+    # « fichier » est exigé dès que l'échange a des fichiers joints (quelle que soit l'étiquette), ou si l'étiquette le dit
+    if file_ids or (FICHIER in wanted and classes is not None):
+        if decide(level, FICHIER, consented) == BLOCKED:
+            return False
+        if decide(level, FICHIER, consented) == NEEDS_GRANT:
+            ids = {str(f) for f in file_ids}
+            if not ids or not ids <= {str(f) for f in granted_files}:
+                return False
+    return True
+
+
+def mark_classes(classes):
+    """Inscrit les catégories d'un échange qui entre dans le contexte (None : origine inconnue, sensible partout)."""
+    if classes is None:
+        mark_unknown()
+    else:
+        for category in classes:
+            mark(category)
+
+
+def note_history_masked(count):
+    """Nombre d'anciens échanges masqués dans cette requête (le plus grand, si l'historique est relu)."""
+    box = _BOX.get()
+    if box is not None and count > box.masked:
+        box.masked = count
+
+
+def history_masked():
+    box = _BOX.get()
+    return 0 if box is None else box.masked
 
 
 # --- Étiquetage calculé par le serveur ----------------------------------------
@@ -143,11 +179,12 @@ _ENGINE = contextvars.ContextVar("fox_exchange_engine", default=None)
 
 
 class _Box:
-    __slots__ = ("classes", "unknown")
+    __slots__ = ("classes", "unknown", "masked")
 
     def __init__(self):
         self.classes = set()
         self.unknown = False
+        self.masked = 0
 
 
 def begin():
@@ -181,6 +218,18 @@ def mark_unknown():
 def note_engine(name):
     if _BOX.get() is not None and name in ("gemini", "groq"):
         _ENGINE.set(name)
+
+
+def peek():
+    """Catégories déjà inscrites dans la boîte, SANS rien modifier (pour autoriser un envoi en cours).
+
+    Retourne None hors boîte. Origine inconnue : toutes les catégories (prudence). Le texte libre de
+    l'utilisateur est toujours compté : il fait partie de chaque appel au modèle.
+    """
+    classes, _engine = collect(True)
+    if _BOX.get() is None:
+        return None
+    return tuple(DATA_CATEGORIES) if classes is None else tuple(classes)
 
 
 def collect(user_text=True):

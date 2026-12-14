@@ -49,7 +49,7 @@ def gemini_script(agent, monkeypatch):
     """Fournit à Gemini une suite de réponses prévues à l'avance."""
     queue = []
     monkeypatch.setattr(
-        agent.client.models, "generate_content", lambda model, contents, config: queue.pop(0)
+        agent.transport.client.models, "generate_content", lambda model, contents, config: queue.pop(0)
     )
     return queue
 

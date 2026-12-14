@@ -180,7 +180,7 @@ def register_finance_tools():
             "statut": {"type": "STRING", "description": "en cours, suspendu ou terminé (facultatif)"},
             "archives": {"type": "BOOLEAN", "description": "true pour les chantiers archivés (exclus par défaut)"},
         }},
-        classification=READ, run=lister_chantiers, needs_user=True,
+        classification=READ, replayable=True, run=lister_chantiers, needs_user=True,
     ))
     register(Tool(
         name="creer_chantier",
@@ -242,7 +242,7 @@ def register_finance_tools():
             "type": {"type": "STRING", "description": "recette ou dépense (facultatif)"},
             "chantier": {"type": "STRING", "description": "Nom ou numéro du chantier (facultatif)"},
         }},
-        classification=READ, run=lister_ecritures, needs_user=True,
+        classification=READ, replayable=True, run=lister_ecritures, needs_user=True,
     ))
     register(Tool(
         name="bilan",
@@ -252,7 +252,7 @@ def register_finance_tools():
             "mois": {"type": "STRING", "description": "AAAA-MM (par défaut : le mois en cours)"},
             "chantier": {"type": "STRING", "description": "Nom ou numéro du chantier (facultatif)"},
         }},
-        classification=READ, run=bilan, needs_user=True,
+        classification=READ, replayable=True, run=bilan, needs_user=True,
     ))
 
 

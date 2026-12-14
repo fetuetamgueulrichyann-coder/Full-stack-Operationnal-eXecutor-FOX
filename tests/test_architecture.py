@@ -216,7 +216,7 @@ def test_la_passerelle_et_la_politique_n_ont_aucune_entree_ni_import_reseau():
         assert scan_source(source(rel).read_text(encoding="utf-8")) == (set(), set(), set()), rel
 
 
-# --- Gel d'agent.py (phase 1a : aucun nouvel appel externe) ------------------------------------------------------------
+# --- Point de sortie unique : transport.py (phase 1c) ---------------------------------------------------------------------
 class _Sites(ast.NodeVisitor):
     def __init__(self, wanted):
         self.stack, self.found, self.wanted = [], [], wanted
@@ -236,41 +236,61 @@ class _Sites(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def agent_external_sites():
-    tree = ast.parse(source("orchestrator/agent.py").read_text(encoding="utf-8"))
-    visitor = _Sites(lambda n: n.split(".")[0] in ("httpx", "genai", "client") or n.endswith("generate_content"))
-    visitor.visit(tree)
+def _is_external(name):
+    return (name.split(".")[0] in ("httpx", "genai", "client", "opener") or name.endswith("generate_content")
+            or name.startswith("urllib.request"))
+
+
+def external_sites(rel):
+    visitor = _Sites(_is_external)
+    visitor.visit(ast.parse(source(rel).read_text(encoding="utf-8")))
     return visitor.found
 
 
-def test_agent_py_garde_exactement_ses_appels_externes():
+def test_transport_py_garde_exactement_ses_appels_externes():
     """Emplacement (fonction), appelé et signature : un appel déplacé ou modifié est détecté, pas seulement ajouté."""
-    assert sorted(agent_external_sites()) == sorted(al.AGENT_EXTERNAL_SITES)
+    assert sorted(external_sites("orchestrator/transport.py")) == sorted(al.TRANSPORT_EXTERNAL_SITES)
 
 
-def test_agent_py_ne_reference_les_clients_externes_que_par_ces_appels():
-    """Pas d'alias (`post = httpx.post`) ni de référence détournée aux clients externes."""
+def test_agent_py_ne_contient_plus_aucun_appel_ni_import_externe():
     tree = ast.parse(source("orchestrator/agent.py").read_text(encoding="utf-8"))
-    called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert external_sites("orchestrator/agent.py") == []
+    imports, _, _ = scan_source(source("orchestrator/agent.py").read_text(encoding="utf-8"))
+    assert not imports, imports
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Attribute, ast.Name)) and id(node) not in called:
+        if isinstance(node, (ast.Attribute, ast.Name)):
             name = dotted(node)
-            if name and name.split(".")[0] in ("httpx", "genai") and not isinstance(node, ast.Name):
-                # un attribut non appelé n'est toléré que pour intercepter une exception (httpx.TransportError...)
-                assert re.fullmatch(r"httpx\.[A-Za-z]*(Error|Exception|Timeout)", name), name
+            assert not (name and name.split(".")[0] in ("httpx", "genai", "client")), name
 
 
-def test_agent_py_n_alias_pas_les_fonctions_reseau():
-    tree = ast.parse(source("orchestrator/agent.py").read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Attribute, ast.Name)):
-            name = dotted(node.value)
-            assert name not in ("httpx.post", "httpx.get", "httpx.request", "httpx.Client", "client.models.generate_content"), name
+def test_chaque_envoi_de_transport_est_precede_de_la_passerelle_dans_la_meme_fonction():
+    """egress.gate(...) doit apparaître avant l'appel sortant, dans la fonction qui l'effectue."""
+    tree = ast.parse(source("orchestrator/transport.py").read_text(encoding="utf-8"))
+    checked = 0
+    for func in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        gates = [n.lineno for n in ast.walk(func) if isinstance(n, ast.Call) and dotted(n.func) == "egress.gate"]
+        sends = [
+            n.lineno for n in ast.walk(func)
+            if isinstance(n, ast.Call) and _is_external(dotted(n.func) or "")
+        ]
+        for line in sends:
+            checked += 1
+            assert gates and min(gates) < line, f"{func.name} : envoi ligne {line} sans egress.gate() avant"
+    assert checked == 4  # gemini_generate, groq_post_json et tts_request (Request + ouverture)
+
+
+def test_les_autres_modules_n_alias_pas_les_fonctions_reseau():
+    for rel, path in python_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Attribute, ast.Name)):
+                name = dotted(node.value)
+                assert name not in ("httpx.post", "httpx.get", "httpx.request", "httpx.Client", "client.models.generate_content"), (rel, name)
 
 
 def entry_calls():
     result = []
-    names = {"groq_post", "_call_with_retry", "generate_with_retry", "groq_chat", "groq_complete", "complete"}
+    names = {"groq_post", "_call_with_retry", "generate_with_retry", "groq_chat", "groq_complete", "complete", "gemini_generate", "groq_post_json"}
     for rel, path in python_files():
         if not rel.startswith("orchestrator/"):
             continue
@@ -302,3 +322,16 @@ def test_chaque_outil_du_code_declare_une_categorie():
                     missing.append(f"{rel}:{node.lineno}")
     assert total >= 30, total  # 29 outils + l'annulation
     assert not missing, missing
+
+
+def test_speech_py_n_a_plus_aucun_acces_reseau_direct():
+    """La voix envoie par transport.tts_request (donc après egress.gate) : plus aucune entrée provisoire."""
+    text = source("orchestrator/speech.py").read_text(encoding="utf-8")
+    imports, _, _ = scan_source(text)
+    assert not imports, imports
+    assert "urllib.request" not in text and "urlopen(" not in text
+    tree = ast.parse(text)
+    calls = [dotted(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    assert calls.count("transport.tts_request") == 1  # un seul point d'envoi dans speech.py
+    for name in calls:
+        assert not _is_external(name or ""), name

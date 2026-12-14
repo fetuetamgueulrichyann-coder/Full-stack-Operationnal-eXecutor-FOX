@@ -15,7 +15,8 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
+
+import privacy
 
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 # Modèles essayés dans l'ordre (le suivant est tenté si le précédent n'existe pas pour cette clé).
@@ -29,10 +30,11 @@ SAMPLE_RATE = 24000
 class SpeechError(Exception):
     """Échec de la synthèse. `code` : voice_disabled | upstream_error | empty_audio."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, refusal=None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.refusal = refusal  # egress.EgressRefused quand la passerelle a refusé l'envoi
 
 
 PROVIDERS = ("gemini", "elevenlabs")
@@ -215,13 +217,29 @@ def _request_body(text, voice, style):
     }
 
 
-def _post(url, payload, key, opener):
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(), method="POST",
-        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+def _kill_switch():
+    """PRIVACY_BLOCK_ALL=1 : aucun texte ne part chez un fournisseur de voix (prioritaire, sans contexte requis)."""
+    if privacy.block_all():
+        raise SpeechError("blocked", "envoi bloqué par l'interrupteur d'urgence (PRIVACY_BLOCK_ALL=1)")
+
+
+def _send(provider, url, data, headers, opener, segments):
+    """Envoi d'un texte à un service de voix, par le point de sortie unique (transport.py + egress.gate)."""
+    _kill_switch()
+    import egress, transport  # chargés à la demande : le nettoyage du texte ne dépend ni de la base ni du réseau
+
+    try:
+        return transport.tts_request(provider, url, data, headers, TIMEOUT_SECONDS, opener, segments)
+    except egress.EgressRefused as exc:
+        raise SpeechError("blocked", "envoi refusé par la passerelle de confidentialité (%s)" % exc.code, exc) from exc
+
+
+def _post(url, payload, key, opener, segments=None):
+    raw = _send(
+        "gemini_tts", url, json.dumps(payload).encode(),
+        {"Content-Type": "application/json", "x-goog-api-key": key}, opener, segments,
     )
-    with opener(req, timeout=TIMEOUT_SECONDS) as response:
-        return json.loads(response.read().decode())
+    return json.loads(raw.decode())
 
 
 # Un modèle dont le quota est épuisé (429) est mis de côté un moment : on ne le sollicite plus pour rien,
@@ -292,7 +310,7 @@ def _audio_of(data):
     return b"", ", ".join(notes) or "aucun contenu"
 
 
-def _gemini(spoken, env, opener, voice_override=None):
+def _gemini(spoken, env, opener, voice_override=None, segments=None):
     """Son (WAV) de `spoken` par Gemini : nouvel essai si la réponse est vide, puis modèle suivant."""
     key = env["GEMINI_API_KEY"].strip()
     configured = (env.get("VOICE_MODEL") or "").strip()
@@ -309,7 +327,7 @@ def _gemini(spoken, env, opener, voice_override=None):
         style = "prebuilt"
         for _attempt in range(3):
             try:
-                data = _post(url, _request_body(spoken, voice, style), key, opener)
+                data = _post(url, _request_body(spoken, voice, style), key, opener, segments)
             except urllib.error.HTTPError as exc:
                 if exc.code == 400 and style == "prebuilt":  # autre écriture de la voix
                     style = "simple"
@@ -341,7 +359,7 @@ def _gemini(spoken, env, opener, voice_override=None):
     raise SpeechError("upstream_error", f"synthèse refusée — {detail}")
 
 
-def _elevenlabs(spoken, env, opener):
+def _elevenlabs(spoken, env, opener, segments=None):
     """Son (MP3) de `spoken` par ElevenLabs. Les clés et l'identifiant de voix viennent de .env."""
     if _cooling_now("elevenlabs"):
         raise SpeechError("busy", "ElevenLabs est en pause")
@@ -351,14 +369,12 @@ def _elevenlabs(spoken, env, opener):
     models = (configured,) if configured else ELEVEN_MODELS
     last_status = None
     for model in models:
-        req = urllib.request.Request(
-            ELEVEN_URL.format(voice=urllib.parse.quote(voice, safe="")),
-            data=json.dumps({"text": spoken, "model_id": model}).encode(), method="POST",
-            headers={"Content-Type": "application/json", "Accept": "audio/mpeg", "xi-api-key": key},
-        )
         try:
-            with opener(req, timeout=TIMEOUT_SECONDS) as response:
-                audio = response.read()
+            audio = _send(
+                "elevenlabs", ELEVEN_URL.format(voice=urllib.parse.quote(voice, safe="")),
+                json.dumps({"text": spoken, "model_id": model}).encode(),
+                {"Content-Type": "application/json", "Accept": "audio/mpeg", "xi-api-key": key}, opener, segments,
+            )
         except urllib.error.HTTPError as exc:
             last_status = exc.code
             if exc.code == 429:  # quota ou trop de demandes : pause
@@ -378,10 +394,10 @@ def _elevenlabs(spoken, env, opener):
     raise SpeechError("upstream_error", f"ElevenLabs refuse la demande ({last_status})")
 
 
-def synthesize_audio(text, env=None, opener=None, voice=None):
+def synthesize_audio(text, env=None, opener=None, voice=None, segments=None):
     """Retourne (son, type MIME, moteur). Essaie les moteurs dans l'ordre ; lève SpeechError."""
     env = os.environ if env is None else env
-    opener = opener or urllib.request.urlopen
+    _kill_switch()
     if env.get("VOICE_ENABLED", "1").strip() == "0":
         raise SpeechError("voice_disabled", "la voix est désactivée")
     chain = providers(env)
@@ -394,9 +410,11 @@ def synthesize_audio(text, env=None, opener=None, voice=None):
     for name in chain:
         try:
             if name == "elevenlabs":
-                return _elevenlabs(spoken, env, opener), "audio/mpeg", name
-            return _gemini(spoken, env, opener, voice), "audio/wav", name
+                return _elevenlabs(spoken, env, opener, segments), "audio/mpeg", name
+            return _gemini(spoken, env, opener, voice, segments), "audio/wav", name
         except SpeechError as exc:
+            if exc.code == "blocked":  # refus de confidentialité : jamais de repli vers un autre service de voix
+                raise
             if last is None or exc.code == "busy":
                 last = exc
     raise last

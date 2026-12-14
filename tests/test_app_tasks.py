@@ -166,7 +166,7 @@ def test_le_journal_garde_les_actions_sans_le_texte(client, db, owner):
 @pytest.fixture
 def gemini_script(agent, monkeypatch):
     queue = []
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda model, contents, config: queue.pop(0))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda model, contents, config: queue.pop(0))
     return queue
 
 

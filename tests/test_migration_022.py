@@ -31,7 +31,7 @@ def before(tmp_path, migrate):
     old = tmp_path / "migrations"
     old.mkdir()
     for path in sorted((DB_DIR / "migrations").glob("*.sql")):
-        if not path.name.startswith("022"):
+        if path.name < "022":  # tout ce qui précède la 022 (la 023 et les suivantes viennent après)
             shutil.copy(path, old / path.name)
     migrate.run(url, old)
     conn = psycopg2.connect(url)
@@ -54,14 +54,14 @@ def run_sql(url, sql, args=()):
 
 @pytest.fixture
 def after(before, migrate):
-    assert migrate.run(before, DB_DIR / "migrations") == ["022_confidentialite.sql"]
+    assert [n for n in migrate.run(before, DB_DIR / "migrations") if n.startswith("022")] == ["022_confidentialite.sql"]
     return before
 
 
 def test_la_migration_s_applique_sur_des_donnees_existantes_sans_les_toucher(before, migrate):
     snapshot = run_sql(before, "SELECT id, user_id, user_message, bot_reply, created_at FROM conversations ORDER BY id")
     chats = run_sql(before, "SELECT id, user_id, title FROM chats ORDER BY id")
-    assert migrate.run(before, DB_DIR / "migrations") == ["022_confidentialite.sql"]
+    assert [n for n in migrate.run(before, DB_DIR / "migrations") if n.startswith("022")] == ["022_confidentialite.sql"]
     assert run_sql(before, "SELECT id, user_id, user_message, bot_reply, created_at FROM conversations ORDER BY id") == snapshot
     assert run_sql(before, "SELECT id, user_id, title FROM chats ORDER BY id") == chats
     # anciens échanges : étiquette et moteur inconnus (NULL), traités comme sensibles

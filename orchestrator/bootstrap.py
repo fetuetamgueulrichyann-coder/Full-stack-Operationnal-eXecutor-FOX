@@ -18,6 +18,7 @@ import sys
 
 import accounts
 import db
+import private_purge
 
 log = logging.getLogger("bootstrap")
 
@@ -102,5 +103,14 @@ def main():
     return 0
 
 
+def purge_private_at_startup():
+    """Au démarrage du conteneur : supprime les échanges privés expirés, sans attendre un message. Ne bloque jamais le démarrage."""
+    deleted = private_purge.run_if_due(force=True)
+    if deleted is None:
+        log.warning("Nettoyage du contexte privé au démarrage non effectué (voir le journal) ; il sera retenté.")
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    purge_private_at_startup()
+    sys.exit(code)

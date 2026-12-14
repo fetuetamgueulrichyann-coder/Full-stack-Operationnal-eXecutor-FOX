@@ -65,8 +65,9 @@ def cmd_revoke_invite(args):
 
 def cmd_purge(args):
     result = db.purge_history()  # durées : RETENTION_DAYS_OWNER / RETENTION_DAYS_TESTER
+    private = db.purge_private_context()
     print(
-        f"{result['chats']} conversation(s) supprimée(s), {result['private']} contexte(s) privé(s), "
+        f"{result['chats']} conversation(s) supprimée(s), {private} contexte(s) privé(s), "
         f"{result['tasks']} tâche(s) close(s)."
     )
     return 0

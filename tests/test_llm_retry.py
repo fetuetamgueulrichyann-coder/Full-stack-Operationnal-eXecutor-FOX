@@ -15,7 +15,7 @@ def gemini(agent, monkeypatch):
             raise item
         return item
 
-    monkeypatch.setattr(agent.client.models, "generate_content", fake_generate)
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", fake_generate)
     monkeypatch.setattr(agent.time, "sleep", lambda s: state["sleeps"].append(s))
     monkeypatch.setattr(agent, "LLM_MAX_ATTEMPTS", 4)
     monkeypatch.setattr(agent, "LLM_RETRY_BUDGET_SECONDS", 40)

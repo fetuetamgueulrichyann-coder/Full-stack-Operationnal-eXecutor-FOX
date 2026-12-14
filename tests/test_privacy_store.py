@@ -268,7 +268,7 @@ def test_message_retenu_repris_une_seule_fois(db, chat):
     store.hold_message(USER, chat, operation, {"text": "bonjour", "files": []})
     assert store.take_held(OTHER, operation) is None  # un autre utilisateur ne le reprend pas
     got = store.take_held(USER, operation)
-    assert got == {"payload": {"text": "bonjour", "files": []}, "chat_id": chat}
+    assert got == {"payload": {"text": "bonjour", "files": [], "state": "held"}, "chat_id": chat}
     assert store.take_held(USER, operation) is None
     assert count(db, "held_messages") == 0
 
@@ -281,7 +281,7 @@ def test_message_retenu_expire_et_annulation(db, chat):
     store.hold_message(USER, chat, "a", {"text": "x"})
     store.hold_message(USER, chat, "b", {"text": "x"})
     assert store.cancel_held(USER, "a") == 1
-    assert store.cancel_held(USER) == 2  # « b » et le message expiré resté en base
+    assert store.cancel_held(USER) == 1  # « b » ; le message expiré a été supprimé physiquement par hold_message
     assert count(db, "held_messages") == 0
 
 

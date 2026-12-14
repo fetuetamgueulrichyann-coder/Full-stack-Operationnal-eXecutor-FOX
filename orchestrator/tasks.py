@@ -274,7 +274,7 @@ def register_task_tools():
         parameters={"type": "OBJECT", "properties": {
             "statut": {"type": "STRING", "description": "ouvertes (par défaut), a_faire, en_cours, terminee ou annulee"},
         }},
-        classification=READ, run=lister_taches, needs_user=True,
+        classification=READ, replayable=True, run=lister_taches, needs_user=True,
     ))
     register(Tool(
         name="creer_tache",

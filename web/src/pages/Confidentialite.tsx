@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 import { usePrivacyInfo, usePrivacySettings } from "../lib/privacy";
 import { ConsentBlock, Disclosure, EnforcementNotice } from "../components/PrivacyParts";
 import { Icon } from "../components/Icon";
+import { PrivacyActivity } from "../components/PrivacyActivity";
 
 const KIND_LABEL: Record<string, string> = { llm: "Intelligence artificielle", tts: "Voix (lecture à voix haute)" };
 
@@ -68,10 +69,12 @@ export function Confidentialite() {
           <p className="sub">Votre historique, votre mémoire, votre agenda et vos devis sont stockés sur le serveur de FOX. Vous pouvez les consulter et les effacer dans <Link to="/prive">Vie privée</Link>.</p>
         </Disclosure>
         <div className="pv-tracking">
-          <span className="pv-pill">Bientôt, phase 1c</span>
-          <p>{info?.tracking.notice ?? "Le suivi des envois commence avec la phase 1c. Les envois ne sont pas encore tracés."}</p>
+          <span className="pv-pill ok">Suivi actif</span>
+          <p>{info?.tracking.notice ?? "Chaque envoi à un fournisseur est noté ici : qui, quelles catégories de données, quand. Jamais le contenu."}</p>
         </div>
       </section>
+
+      <PrivacyActivity />
 
       <section className="pv-section pv-reveal" style={{ ["--i" as string]: 3 }} aria-label="Information lue">
         <h2>Information lue</h2>

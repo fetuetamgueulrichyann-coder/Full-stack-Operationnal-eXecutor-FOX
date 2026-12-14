@@ -1,4 +1,4 @@
-"""Liste blanche des modules autorisés à sortir du réseau, et gel des appels externes d'agent.py.
+"""Liste blanche des modules autorisés à sortir du réseau, et gel des appels externes de transport.py.
 
 Règles (voir docs/CONFIDENTIALITE.md) :
 - une entrée par fichier, avec la liste EXACTE des modules réseau qu'il peut importer ;
@@ -11,17 +11,12 @@ Règles (voir docs/CONFIDENTIALITE.md) :
 """
 
 PHASES = ("1a", "1b", "1c", "1d")
-CURRENT_PHASE = "1a"
+CURRENT_PHASE = "1c"
 
 # Plafonds : la liste doit rester petite.
 MAX_ENTRIES = 12  # fichiers
 MAX_MODULES = 18  # modules, tous fichiers confondus
-TEMPORARY_MODULES = {
-    ("orchestrator/agent.py", "httpx"),
-    ("orchestrator/agent.py", "google.genai"),
-    ("orchestrator/app.py", "google.genai.errors"),
-    ("orchestrator/speech.py", "urllib.request"),
-}
+TEMPORARY_MODULES = set()  # la dernière dérogation temporaire (speech.py) a été retirée en 1c (C4)
 
 def _m(module, status, why, remove_in=None):
     entry = {"module": module, "status": status, "why": why}
@@ -32,24 +27,16 @@ def _m(module, status, why, remove_in=None):
 
 # fichier -> modules réseau qu'il peut importer (chacun avec son statut et sa raison).
 ALLOWLIST = {
-    # --- TEMPORAIRES : passeront par egress.py en phase 1c -------------------------------------------------
-    "orchestrator/agent.py": [
-        _m("httpx", "temporary", "Appel existant à Groq (chat, outils, secours). Gelé en 1a : aucun appel ajouté ; "
-           "sera branché sur egress.py puis déplacé en 1c.", "1c"),
-        _m("google.genai", "temporary", "Appel existant à Gemini (chat, outils). Gelé en 1a : aucun appel ajouté ; "
-           "sera branché sur egress.py puis déplacé en 1c.", "1c"),
+    # --- PERMANENTES : le point de sortie unique des modèles + canaux distincts, justifiés -------------------
+    "orchestrator/transport.py": [
+        _m("httpx", "permanent", "Point de sortie unique vers Groq : chaque appel est précédé de egress.gate() dans la même fonction."),
+        _m("google.genai", "permanent", "Point de sortie unique vers Gemini : chaque appel est précédé de egress.gate() dans la même fonction."),
+        _m("urllib.request", "permanent", "Point de sortie unique vers les services de voix (Gemini TTS, ElevenLabs) : chaque envoi est précédé de egress.gate() dans la même fonction."),
     ],
     "orchestrator/app.py": [
-        _m("google.genai.errors", "temporary", "Importe seulement les classes d'erreur de Gemini pour répondre 502 ; "
-           "aucun appel. Remplacé par une erreur neutre de la passerelle en 1c.", "1c"),
         _m("webpush", "permanent", "Routes de configuration des notifications push (clé publique, abonnement) ; "
            "même canal que webpush.py."),
     ],
-    "orchestrator/speech.py": [
-        _m("urllib.request", "temporary", "Synthèse vocale (Gemini TTS, ElevenLabs) : le texte lu part chez le fournisseur. "
-           "Sera soumise aux catégories du texte lu et à `voix` via egress.py en 1c.", "1c"),
-    ],
-    # --- PERMANENTES : canaux distincts, justifiés ----------------------------------------------------------
     "orchestrator/webpush.py": [
         _m("urllib.request", "permanent", "Envoi des notifications push vers le service push du navigateur "
            "(contenu réglé par notification_detail, phases 1b/1d)."),
@@ -74,16 +61,20 @@ ALLOWLIST = {
     ],
 }
 
-# Appels externes d'agent.py gelés : (fonction englobante, appelé, nb d'arguments positionnels, mots-clés).
-# Un appel déplacé, ajouté, renommé ou dont la signature change fait échouer le test.
-AGENT_EXTERNAL_SITES = [
+# Appels externes de transport.py gelés : (fonction englobante, appelé, nb d'arguments positionnels, mots-clés).
+# Chaque fonction qui envoie doit appeler egress.gate() AVANT l'envoi (le client créé au chargement n'envoie rien).
+TRANSPORT_EXTERNAL_SITES = [
     ("<module>", "genai.Client", 0, ("api_key", "http_options")),
-    ("_call_with_retry", "client.models.generate_content", 0, ("config", "contents", "model")),
-    ("groq_post", "httpx.post", 1, ("headers", "json", "timeout")),
+    ("gemini_generate", "client.models.generate_content", 0, ("config", "contents", "model")),
+    ("groq_post_json", "httpx.post", 1, ("headers", "json", "timeout")),
+    ("tts_request", "urllib.request.Request", 1, ("data", "headers", "method")),
+    ("tts_request", "opener", 1, ("timeout",)),
 ]
 
 # Chemins internes qui mènent à ces appels : (fichier, fonction englobante, appelé, positionnels, mots-clés).
 AGENT_ENTRY_CALLS = [
+    ("orchestrator/agent.py", "_call_with_retry", "transport.gemini_generate", 3, ()),
+    ("orchestrator/agent.py", "groq_post", "transport.groq_post_json", 4, ()),
     ("orchestrator/agent.py", "generate_with_retry", "_call_with_retry", 3, ()),
     ("orchestrator/agent.py", "generate_with_retry", "_call_with_retry", 3, ()),
     ("orchestrator/agent.py", "groq_complete", "groq_post", 2, ()),
@@ -94,7 +85,7 @@ AGENT_ENTRY_CALLS = [
     ("orchestrator/agent.py", "complete", "groq_complete", 1, ("temperature",)),
     ("orchestrator/agent.py", "chat", "groq_chat", 5, ()),
     ("orchestrator/agent.py", "chat", "generate_with_retry", 3, ("can_switch",)),
-    ("orchestrator/app.py", "message", "agent.chat", 3, ("chat_id", "private")),
+    ("orchestrator/app.py", "run_message", "agent.chat", 3, ("chat_id", "private")),
     ("orchestrator/mail.py", "draft", "agent.complete", 3, ()),
     ("orchestrator/mail.py", "improve", "agent.complete", 3, ()),
     ("orchestrator/mail.py", "summarize", "agent.complete", 3, ()),

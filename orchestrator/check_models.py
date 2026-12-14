@@ -25,6 +25,10 @@ DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ]
+if os.environ.get("PRIVACY_BLOCK_ALL", "").strip() == "1":  # interrupteur d'urgence : aucun appel externe
+    print("PRIVACY_BLOCK_ALL=1 : aucun appel externe n'est effectué.")
+    sys.exit(0)
+
 MODELS = sys.argv[1:] or DEFAULT_MODELS
 
 client = genai.Client(

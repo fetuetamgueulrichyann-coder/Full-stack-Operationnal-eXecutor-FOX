@@ -310,7 +310,7 @@ def test_le_journal_lisible_mentionne_les_emails(client, model, alice, agent):
 def test_complete_testeur_utilise_groq_seulement(agent, monkeypatch):
     seen = []
     monkeypatch.setattr(agent, "groq_complete", lambda messages, temperature=0.7: seen.append((messages, temperature)) or ("ok", 7))
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda **k: pytest.fail("Gemini ne doit pas être appelé"))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda **k: pytest.fail("Gemini ne doit pas être appelé"))
     assert agent.complete("tester", "SYS", "PROMPT") == ("ok", 7)
     assert seen[0][0] == [{"role": "system", "content": "SYS"}, {"role": "user", "content": "PROMPT"}]
 
@@ -328,14 +328,14 @@ def test_complete_proprietaire_utilise_gemini_sans_outils(agent, helpers, monkey
         seen.update(model=model, config=config)
         return helpers.response("Réponse", tokens=55)
 
-    monkeypatch.setattr(agent.client.models, "generate_content", generate)
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", generate)
     assert agent.complete("owner", "SYS", "PROMPT") == ("Réponse", 55)
     assert seen["model"] == agent.GEMINI_MODEL and not seen["config"].tools
     assert seen["config"].system_instruction == "SYS"
 
 
 def test_complete_proprietaire_bascule_sur_groq(agent, helpers, monkeypatch):
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda **k: (_ for _ in ()).throw(helpers.error(503)))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda **k: (_ for _ in ()).throw(helpers.error(503)))
     monkeypatch.setattr(agent, "GROQ_API_KEY", "cle")
     monkeypatch.setattr(agent, "LLM_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(agent, "groq_complete", lambda messages, temperature=0.7: ("de Groq", 9))
@@ -343,7 +343,7 @@ def test_complete_proprietaire_bascule_sur_groq(agent, helpers, monkeypatch):
 
 
 def test_complete_proprietaire_sans_secours(agent, helpers, monkeypatch):
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda **k: (_ for _ in ()).throw(helpers.error(503)))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda **k: (_ for _ in ()).throw(helpers.error(503)))
     monkeypatch.setattr(agent, "GROQ_API_KEY", "")
     monkeypatch.setattr(agent, "LLM_MAX_ATTEMPTS", 1)
     with pytest.raises(agent.LLMUnavailable):
@@ -351,6 +351,6 @@ def test_complete_proprietaire_sans_secours(agent, helpers, monkeypatch):
 
 
 def test_complete_reponse_vide(agent, helpers, monkeypatch):
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda **k: helpers.response("   "))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda **k: helpers.response("   "))
     with pytest.raises(agent.LLMUnavailable):
         agent.complete("owner", "S", "P")

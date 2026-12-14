@@ -178,7 +178,7 @@ def register_commercial_tools():
         parameters={"type": "OBJECT", "properties": {
             "recherche": {"type": "STRING", "description": "Partie du nom à chercher (facultatif)"},
         }},
-        classification=READ, run=lister_clients, needs_user=True,
+        classification=READ, replayable=True, run=lister_clients, needs_user=True,
     ))
     register(Tool(
         name="creer_client",
@@ -201,7 +201,7 @@ def register_commercial_tools():
             "statut": {"type": "STRING", "description": "brouillon, envoyé, accepté ou refusé (facultatif)"},
             "archives": {"type": "BOOLEAN", "description": "true pour lister les devis archivés (par défaut, ils sont exclus)"},
         }},
-        classification=READ, run=lister_devis, needs_user=True,
+        classification=READ, replayable=True, run=lister_devis, needs_user=True,
     ))
     register(Tool(
         name="creer_devis",

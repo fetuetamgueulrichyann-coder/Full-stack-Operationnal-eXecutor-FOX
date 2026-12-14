@@ -162,15 +162,30 @@ def current_chat_id(user_id):
         return _latest_chat(cur, user_id)
 
 
-def load_history(user_id, limit, chat_id=None, with_files=False):
-    """Derniers échanges d'une conversation (par défaut la conversation active).
+def recent_replies(user_id, limit=25):
+    """Dernières réponses de FOX (toutes conversations) avec les fichiers joints et les étiquettes de leur échange.
 
-    with_files : renvoie des triplets (message brut, réponse, fichiers joints) au lieu de paires."""
+    Sert à retrouver d'où vient un texte lu à voix haute. Retourne [(réponse, fichiers joints, étiquettes, conversation)]."""
+    with cursor() as cur:
+        cur.execute(
+            "SELECT bot_reply, attachments, data_classes, chat_id FROM conversations WHERE user_id = %s "
+            "ORDER BY created_at DESC, id DESC LIMIT %s",
+            (user_id, limit),
+        )
+        return [(r, a or [], c, chat) for r, a, c, chat in cur.fetchall()]
+
+
+def load_history_rows(user_id, limit, chat_id=None):
+    """Derniers échanges d'une conversation, AVEC leurs étiquettes, sans rien inscrire dans la boîte d'étiquetage.
+
+    Retourne (lignes, identifiant de la conversation) ; ligne = (message brut, réponse, fichiers joints, étiquettes).
+    Étiquettes None : échange d'avant la confidentialité (sensible partout). C'est à l'appelant (history_gate) de décider
+    quels échanges peuvent entrer dans le contexte envoyé, puis d'inscrire leurs catégories."""
     with cursor() as cur:
         if chat_id is None:
             chat_id = _latest_chat(cur, user_id)
             if chat_id is None:
-                return []
+                return [], None
         cur.execute(
             """
             SELECT user_message, bot_reply, attachments, data_classes FROM conversations
@@ -182,15 +197,24 @@ def load_history(user_id, limit, chat_id=None, with_files=False):
         )
         rows = cur.fetchall()
     rows.reverse()
-    for _, _, _, classes in rows:  # ces échanges entrent dans le contexte : ils transmettent leurs catégories
-        if classes is None:
-            privacy.mark_unknown()  # étiquette inconnue (échange d'avant la confidentialité) : sensible partout
-        else:
-            for category in classes:
-                privacy.mark(category)
+    return [(u, b, a or [], c) for u, b, a, c in rows], chat_id
+
+
+def load_history(user_id, limit, chat_id=None, with_files=False):
+    """Derniers échanges d'une conversation (par défaut la conversation active).
+
+    with_files : renvoie des triplets (message brut, réponse, fichiers joints) au lieu de paires.
+    Tous les échanges lus sont réputés entrer dans le contexte : leurs catégories sont inscrites (sans masquage)."""
+    rows, _ = load_history_rows(user_id, limit, chat_id)
+    for _, _, _, classes in rows:
+        privacy.mark_classes(classes)
     if with_files:
-        return [(u, b, a or []) for u, b, a, _ in rows]
-    return [(_with_attachment_note(u, a), b) for u, b, a, _ in rows]
+        return [(u, b, a) for u, b, a, _ in rows]
+    return [(with_attachment_note(u, a), b) for u, b, a, _ in rows]
+
+
+def with_attachment_note(user_message, attachments):
+    return _with_attachment_note(user_message, attachments)
 
 
 def _with_attachment_note(user_message, attachments):
@@ -357,15 +381,33 @@ def set_private(user_id, on):
             cur.execute("DELETE FROM private_context WHERE user_id = %s", (user_id,))
 
 
-def save_private_exchange(user_id, user_message, bot_reply):
+def save_private_exchange(user_id, user_message, bot_reply, data_classes=None):
+    """Mémoire courte du mode privé. data_classes : catégories réellement utilisées (None = inconnu, sensible partout)."""
     with cursor() as cur:
         cur.execute(
-            "INSERT INTO private_context (user_id, user_message, bot_reply) VALUES (%s, %s, %s)",
-            (user_id, user_message, bot_reply),
+            "INSERT INTO private_context (user_id, user_message, bot_reply, data_classes) VALUES (%s, %s, %s, %s)",
+            (user_id, user_message, bot_reply, None if data_classes is None else list(data_classes)),
         )
 
 
-def load_private_history(user_id, limit):
+def load_private_rows(user_id, limit):
+    """Contexte du mode privé avec ses étiquettes, sans rien inscrire : [(message, réponse, étiquettes ou None)]."""
+    with cursor() as cur:
+        cur.execute(
+            """
+            SELECT user_message, bot_reply, data_classes FROM private_context
+            WHERE user_id = %s AND created_at > now() - make_interval(mins => %s)
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+            """,
+            (user_id, PRIVATE_CONTEXT_MINUTES, limit),
+        )
+        rows = cur.fetchall()
+    rows.reverse()
+    return rows
+
+
+def load_private_history(user_id, limit, mark=True):
     with cursor() as cur:
         cur.execute(
             """
@@ -378,17 +420,47 @@ def load_private_history(user_id, limit):
         )
         rows = cur.fetchall()
     rows.reverse()
-    if rows:
+    if rows and mark:
         privacy.mark_unknown()  # le contexte privé n'est pas étiqueté : sensible dans toutes les catégories
     return rows
 
 
 # --- Purge de l'historique ancien --------------------------------------------
+PURGE_TIMEOUT_MS = 2000  # plafond de chaque étape du nettoyage du contexte privé (connexion, verrou, requête)
+
+
+def purge_private_context():
+    """Supprime les échanges du mode privé de plus de PRIVATE_CONTEXT_MINUTES minutes (lignes entières, étiquettes comprises).
+
+    Transaction à part : elle ne dépend ni ne perturbe la purge des conversations. Même seuil que la lecture
+    (`load_private_rows`) : un échange encore lisible n'est jamais supprimé. Retourne le nombre de lignes supprimées.
+
+    Connexion dédiée et bornée (elle est appelée depuis le healthcheck) : pas le pool, dont l'ouverture d'une connexion
+    n'a aucun délai. connect_timeout et tcp_user_timeout bornent la connexion et un réseau muet ; statement_timeout et
+    lock_timeout bornent la requête et l'attente d'un verrou. Chaque étape dure au plus 2 secondes.
+    """
+    conn = psycopg2.connect(
+        os.environ["DATABASE_URL"],
+        connect_timeout=PURGE_TIMEOUT_MS // 1000,
+        tcp_user_timeout=PURGE_TIMEOUT_MS,
+        options=f"-c statement_timeout={PURGE_TIMEOUT_MS} -c lock_timeout={PURGE_TIMEOUT_MS}",
+    )
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM private_context WHERE created_at < now() - make_interval(mins => %s)",
+                (PRIVATE_CONTEXT_MINUTES,),
+            )
+            return cur.rowcount
+    finally:
+        conn.close()
+
+
 def purge_history(owner_days=None, tester_days=None):
     """Supprime les conversations inactives depuis trop longtemps (0 = ne jamais purger).
 
-    Retourne {"chats": n, "private": m, "tasks": t, "events": e}. Le contexte du mode privé de plus de
-    PRIVATE_CONTEXT_MINUTES minutes est toujours supprimé.
+    Retourne {"chats": n, "tasks": t, "events": e, "files": f}. Le contexte du mode privé n'est PLUS purgé ici :
+    voir `purge_private_context` (transaction indépendante, module private_purge).
     """
     owner_days = RETENTION_DAYS_OWNER if owner_days is None else owner_days
     tester_days = RETENTION_DAYS_TESTER if tester_days is None else tester_days
@@ -405,12 +477,7 @@ def purge_history(owner_days=None, tester_days=None):
                     (days,),
                 )
                 deleted += cur.rowcount
-        cur.execute(
-            "DELETE FROM private_context WHERE created_at < now() - make_interval(mins => %s)",
-            (PRIVATE_CONTEXT_MINUTES,),
-        )
-        private = cur.rowcount
-    return {"chats": deleted, "private": private, "tasks": purge_closed_tasks(), "events": purge_old_events(), "files": purge_files(owner_days, tester_days)}
+    return {"chats": deleted, "tasks": purge_closed_tasks(), "events": purge_old_events(), "files": purge_files(owner_days, tester_days)}
 
 
 # --- Fichiers joints --------------------------------------------------------------
@@ -881,7 +948,7 @@ JOURNAL_AUDIT_EVENTS = (
     "memory_cleared", "chat_deleted", "history_deleted", "mail_draft", "mail_improve", "mail_summary",
     "client_created", "client_updated", "client_deleted", "quote_created", "quote_status", "quote_deleted",
     "quote_pdf", "business_updated", "event_created", "event_updated", "event_deleted", "timezone_set",
-    "egress", "privacy_settings", "privacy_consent",
+    "egress", "privacy_settings", "privacy_consent", "privacy_grant", "privacy_grant_revoked", "privacy_held",
 )
 
 

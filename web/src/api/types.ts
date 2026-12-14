@@ -53,6 +53,7 @@ export interface MessageResponse {
   chat_id: number | null;
   private: boolean;
   files?: FileInfo[]; // fichiers créés par FOX pour cette réponse (PDF, Word, Excel, zip)
+  history_masked?: number; // anciens échanges non partagés avec le fournisseur (autorisations manquantes)
 }
 
 export interface EventTask {
@@ -274,4 +275,46 @@ export interface PrivacyInfo {
   declared: { gemini_tier: string; groq_zdr: boolean; note: string };
   tracking: { active: boolean; notice: string };
   categories: { id: string; label: string }[];
+}
+
+// --- Autorisations d'envoi (phase 1c) ---
+export type DataCategory = "texte_libre" | "personnel" | "metier" | "fichier" | "voix";
+export interface Grant {
+  id: number;
+  provider: string;
+  category: DataCategory;
+  scope: "message" | "conversation";
+  chat_id: number | null;
+  file_id: string | null;
+  created_at: string;
+  expires_at: string;
+}
+export interface HeldItem {
+  operation_id: string;
+  chat_id: number | null;
+  provider: string;
+  missing: DataCategory[];
+  created_at: string;
+  expires_at: string;
+  kind: "message" | "mail" | "voice";
+}
+export interface SendEntry {
+  at: string;
+  provider: string;
+  label: string;
+  categories: DataCategory[];
+  outcome: string;
+  outcome_label: string;
+  segments: number;
+  applied: boolean;
+}
+/** Ce que le serveur renvoie (409) quand il faut une autorisation avant d'envoyer. */
+export interface GrantRequest {
+  provider: string;
+  missing: DataCategory[];
+  operation_id: string;
+  chat_id: number | null;
+  resumable: boolean;
+  contentKept: boolean;
+  message: string;
 }

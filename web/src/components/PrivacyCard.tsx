@@ -56,7 +56,7 @@ export function PrivacyCard() {
               <h3>Fournisseur d'IA préféré</h3>
               <SaveState field="preferred_provider" pending={pending} saved={saved} />
             </div>
-            <p className="sub">Votre préférence est enregistrée, mais FOX ne l'utilise pas encore : le choix reste automatique jusqu'à la phase 1c.</p>
+            <p className="sub">Votre préférence est enregistrée, mais FOX ne l'utilise pas encore : le choix reste automatique pour l'instant.</p>
             <ChoiceGroup
               label="Fournisseur d'IA préféré"
               options={providerOptions}

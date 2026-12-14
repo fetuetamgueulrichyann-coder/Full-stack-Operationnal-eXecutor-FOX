@@ -179,8 +179,8 @@ def test_info_decrit_les_fournisseurs_et_le_suivi(tester):
     by_id = {p["id"]: p for p in info["providers"]}
     assert set(by_id) == {"gemini", "groq", "gemini_tts", "elevenlabs"}
     assert by_id["groq"]["available"] is True and by_id["gemini"]["available"] is False  # testeur
-    assert info["tracking"]["active"] is False
-    assert "commence avec la phase 1c" in info["tracking"]["notice"] and "pas encore tracés" in info["tracking"]["notice"]
+    assert info["tracking"]["active"] is True
+    assert "Jamais le contenu" in info["tracking"]["notice"]
     assert [c["id"] for c in info["categories"]] == ["texte_libre", "personnel", "metier", "fichier", "voix"]
 
 

@@ -40,8 +40,8 @@ def setup(agent, db, helpers, monkeypatch):
         )
 
     state.Reply = Reply
-    monkeypatch.setattr(agent.client.models, "generate_content", gemini_down)
-    monkeypatch.setattr(agent.httpx, "post", fake_post)
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", gemini_down)
+    monkeypatch.setattr(agent.transport.httpx, "post", fake_post)
     monkeypatch.setattr(agent.time, "sleep", lambda s: None)
     monkeypatch.setattr(agent, "LLM_MAX_ATTEMPTS", 2)
     monkeypatch.setattr(agent, "GEMINI_FALLBACK_MODEL", "")
@@ -139,7 +139,7 @@ def test_pas_de_groq_apres_un_appel_d_outil(agent, db, tools, helpers, setup, mo
             return reponses.pop()
         raise helpers.error(503)
 
-    monkeypatch.setattr(agent.client.models, "generate_content", first_then_down)
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", first_then_down)
     try:
         with pytest.raises(agent.LLMUnavailable):
             agent.chat(1, "Lis ça")

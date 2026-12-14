@@ -13,6 +13,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+import privacy
+
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -117,6 +119,10 @@ class PushError(Exception):
     """Échec temporaire ou refus du service de push."""
 
 
+class Blocked(PushError):
+    """Envoi interdit par l'interrupteur d'urgence : ce n'est pas une panne de l'appareil."""
+
+
 def missing(env=None):
     """Noms des variables VAPID absentes de l'environnement du serveur (pour le diagnostic)."""
     env = os.environ if env is None else env
@@ -131,6 +137,8 @@ def configured(env=None):
 def send(subscription, payload, ttl=3600, urgency="high", env=None, opener=None):
     """Envoie `payload` (dict) à un abonnement {endpoint, p256dh, auth}. Lève Gone ou PushError."""
     env = os.environ if env is None else env
+    if privacy.block_all():  # interrupteur d'urgence : rien ne part, pas même vers un service de push
+        raise Blocked("envoi bloqué par l'interrupteur d'urgence (PRIVACY_BLOCK_ALL=1)")
     if not configured(env):
         raise PushError("notifications non configurées (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY)")
     endpoint = subscription["endpoint"]

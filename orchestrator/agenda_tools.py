@@ -159,7 +159,7 @@ def register_agenda_tools():
         parameters={"type": "OBJECT", "properties": {
             "periode": {"type": "STRING", "description": "aujourd'hui, demain, semaine (par défaut : 7 jours) ou mois"},
         }},
-        classification=READ, run=lister_rdv, needs_user=True,
+        classification=READ, replayable=True, run=lister_rdv, needs_user=True,
     ))
     register(Tool(
         name="creer_rdv",

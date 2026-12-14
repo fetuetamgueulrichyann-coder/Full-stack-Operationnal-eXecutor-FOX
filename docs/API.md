@@ -94,7 +94,7 @@ Légende : 🔒 session (cookie) requise ; ✍️ requête modifiante (jeton CSR
 
 | Route | Description |
 |---|---|
-| `GET /health` | `{"status": "ok"}`. Sans authentification, pour les sondes. |
+| `GET /health` | `{"status": "ok"}` toujours (200). Sans authentification, pour les sondes. Déclenche aussi, au plus toutes les 5 minutes par processus et sans l'attendre, le nettoyage du contexte du mode privé ; son résultat n'influe jamais sur la réponse. |
 
 ### Comptes
 
@@ -110,7 +110,7 @@ Légende : 🔒 session (cookie) requise ; ✍️ requête modifiante (jeton CSR
 
 | Route | Corps / paramètres | Réponse |
 |---|---|---|
-| `POST /message` 🔒✍️ | `text` (obligatoire sauf si des fichiers sont joints, 4 000 caractères au plus) ; `files` (facultatif : 4 identifiants de fichiers envoyés par `POST /files`) ; `chat_id` (facultatif) ; `voice: true` (facultatif : conversation orale, FOX répond court, fait pour être lu à voix haute) | `{reply, pending, chat_id, private, files}`. `pending` est une liste d'actions à confirmer : `[{id, summary}]`. `files` : fichiers créés par FOX pour cette réponse (PDF, Word, Excel, zip), `[{id, name, kind, size}]`, à télécharger avec `GET /files/<id>` (vide si aucun ; jamais créés pour le bot Telegram, qui reçoit une erreur claire côté outil). Erreurs : 400, 404 `file_not_found`, 413, 429 `quota_exceeded`, 502, 503. |
+| `POST /message` 🔒✍️ | `text` (obligatoire sauf si des fichiers sont joints, 4 000 caractères au plus) ; `files` (facultatif : 4 identifiants de fichiers envoyés par `POST /files`) ; `chat_id` (facultatif) ; `voice: true` (facultatif : conversation orale, FOX répond court, fait pour être lu à voix haute) | `{reply, pending, chat_id, private, files, history_masked}`. `history_masked` : nombre d'anciens échanges remplacés par une note dans le contexte envoyé au fournisseur (0 tant que l'application des règles est inactive). `pending` est une liste d'actions à confirmer : `[{id, summary}]`. `files` : fichiers créés par FOX pour cette réponse (PDF, Word, Excel, zip), `[{id, name, kind, size}]`, à télécharger avec `GET /files/<id>` (vide si aucun ; jamais créés pour le bot Telegram, qui reçoit une erreur claire côté outil). Erreurs : 400, 404 `file_not_found`, 413, 429 `quota_exceeded`, 502, 503. |
 | `POST /actions/<id>/confirm` 🔒✍️ | `{}` | `{reply}` : résultat de l'action confirmée. |
 | `POST /actions/<id>/cancel` 🔒✍️ | `{}` | `{reply}`. |
 | `GET /chats` 🔒 | | `{chats: [{id, title, created_at, updated_at, messages}], current, private}`. `current` : conversation active non vide ou `null`. |
@@ -183,7 +183,7 @@ elle contient le titre, le lieu et les détails. Sans réglage ou valeur inconnu
 | `DELETE /files/<id>` 🔒✍️ | | Retire un fichier pas encore joint à un message (`404` s'il est déjà joint ou n'est pas à lui). |
 | `GET /voice/config` 🔒 | | `{enabled, providers, voice_choice, voice, voices, speed, daily_limit, used}` : la voix est-elle disponible, moteurs actifs, choix de voix possible (Gemini en premier), voix et vitesse de l'utilisateur, les 30 voix proposées, plafond et consommation du jour. |
 | `POST /voice/settings` 🔒✍️ | `voice` (nom d'une voix proposée, ou null pour la voix par défaut) ; `speed` (0,7 à 1,5, arrondie à 0,05) | La configuration à jour ; `400` voix inconnue ou vitesse hors bornes. Réglages propres à chaque utilisateur. |
-| `POST /voice/speak` 🔒✍️ | `text` ; `voice` (facultatif : essayer une voix sans l'enregistrer) | Réponse audio (`audio/wav` avec Gemini, `audio/mpeg` avec ElevenLabs ; en-têtes `X-Voice-Provider` et `X-Voice-Ms`) (le texte est nettoyé : sans Markdown, code ni adresses, 1 200 caractères au plus). `400` texte vide ; `409` voix désactivée ; `429` plafond du jour (`voice_quota`) ou tous les modèles saturés (`voice_busy`, caractères rendus) ; `502` synthèse indisponible (`voice_unavailable`, caractères rendus). Rien n'est enregistré, même en mode privé. |
+| `POST /voice/speak` 🔒✍️ | `text` ; `voice` (facultatif : essayer une voix sans l'enregistrer) | Réponse audio (`audio/wav` avec Gemini, `audio/mpeg` avec ElevenLabs ; en-têtes `X-Voice-Provider` et `X-Voice-Ms`) (le texte est nettoyé : sans Markdown, code ni adresses, 1 200 caractères au plus). `400` texte vide ; `409` voix désactivée ; `429` plafond du jour (`voice_quota`) ou tous les modèles saturés (`voice_busy`, caractères rendus) ; `502` synthèse indisponible (`voice_unavailable`, caractères rendus). Rien n'est enregistré, même en mode privé. `operation_id` (facultatif) : identifiant d'une opération retenue (voir ci-dessous). Quand l'application des règles est active (phase 1c, C4) : `403` `privacy_blocked` ou `provider_unavailable`, `409` `grant_required` (`provider`, `missing`, `operation_id`, `retry_with_operation_id`) : donner l'autorisation « message » puis renvoyer la même demande avec `operation_id`. |
 | `DELETE /quotes/<ref>` 🔒✍️ | `{}` | `{status: "deleted"}`. 409 si le devis est envoyé ou accepté. |
 | `GET /quotes/<ref>/pdf` 🔒 | | Le fichier PDF (pas du JSON). |
 | `GET /quotes/<ref>/mail` 🔒 | | Brouillon d'e-mail au client. |
@@ -206,15 +206,22 @@ elle contient le titre, le lieu et les détails. Sans réglage ou valeur inconnu
 | `POST /privacy/settings` 🔒✍️ | `level` (`protege`, `standard`, `strict`) et/ou `preferred_provider` (`gemini`, `groq` ou `null`) et/ou `notification_detail` (`discret`, `complet`) | Les réglages mis à jour (même forme que le `GET`). `400` si valeur inconnue ou fournisseur indisponible pour le compte (un testeur n'a que Groq) ; `403` depuis le bot Telegram (le réglage se change depuis le site). |
 | `POST /privacy/consent` 🔒✍️ | `version` (la version courante, entier) | Les réglages mis à jour. Enregistre version et date de lecture ; ne bloque rien et **n'autorise aucun envoi**. `403` depuis le bot. |
 | `GET /privacy/info` 🔒 | | `{enforcement_active, providers, declared, tracking, categories}` : fournisseurs et ce qu'ils conservent, garanties déclarées par le serveur (`GEMINI_TIER`, `GROQ_ZDR`), et mention que le suivi des envois commence en phase 1c. |
+| `GET /privacy/sends?limit=` 🔒 | | `{sends, enforcement_active}` : derniers envois à des fournisseurs (`provider`, `label`, `categories`, `outcome`, `outcome_label`, `applied`). Métadonnées seulement. **Site seulement** (403 depuis le bot). |
+| `GET /privacy/grants` 🔒 | | `{grants, held}` : autorisations actives et messages en attente d'autorisation. Métadonnées seulement (jamais le texte). **Site seulement** (403 depuis le bot). |
+| `POST /privacy/grants` 🔒 | `provider`, `category`, `scope` (`message` ou `conversation`), + `operation_id` (message) ou `chat_id` (conversation), `file_id` pour `fichier` | Crée une autorisation (201 `{grant}`). **Site seulement** (403 depuis le bot). `message` : seulement pour un message retenu de l'utilisateur, ce fournisseur et une catégorie demandée (404 `held_not_found` sinon). `conversation` : 12 h au plus, durée fixée par le serveur. 400 corps invalide, fournisseur indisponible pour le rôle ou cible d'un autre utilisateur ; 429 `too_many_grants` (100 actives). |
+| `DELETE /privacy/grants/{id}` 🔒 | `{}` | Révoque une autorisation (404 si absente, déjà révoquée ou d'un autre). Site seulement. |
+| `POST /privacy/grants/revoke-all` 🔒 | `{}` | `{revoked: n}`. Site seulement. |
+| `POST /privacy/held/{operation_id}/resume` 🔒 | `{}` (mode privé : `{text, files?, voice?}`) | Reprend un message retenu : réponse de `POST /message`. Site seulement. 409 `grant_required` tant qu'une autorisation manque ; 409 `resume_in_progress` (autre reprise en cours) ; 409 `resume_lost` (ce traitement a perdu son bail : il s'arrête sans rien envoyer ni enregistrer) ; 409 `operation_uncertain` / `grant_required_not_resumable` (effet de bord : jamais relancé, `message_text` rend le texte) ; 400 `message_required` (mode privé sans texte) ; 403 `privacy_blocked` (Strict) ; 404 `held_not_found`. Atomique, quota non recompté. |
+| `POST /privacy/held/{operation_id}/cancel` 🔒 | `{}` | Annule un message retenu (404 `held_not_found` sinon). Site seulement. |
 | `POST /reminders/claim` 🤖 | | Rappels de tâches dus (bot). |
 
 ### E-mails
 
 | Route | Corps | Réponse |
 |---|---|---|
-| `POST /mail/draft` 🔒✍️ | `instruction` | `{to, subject, body}` |
-| `POST /mail/improve` 🔒✍️ | `text` | `{text}` |
-| `POST /mail/summary` 🔒✍️ | `text` | `{summary, pending}` : tâches proposées à confirmer |
+| `POST /mail/draft` 🔒✍️ | `instruction` ; `operation_id` (facultatif, voir `/voice/speak`) | `{to, subject, body}` |
+| `POST /mail/improve` 🔒✍️ | `text` ; `operation_id` (facultatif) | `{text}` |
+| `POST /mail/summary` 🔒✍️ | `text` ; `operation_id` (facultatif) | `{summary, pending}` : tâches proposées à confirmer |
 
 Ces trois routes comptent dans le quota journalier, comme `/message`. FOX ne les envoie jamais : l'utilisateur
 copie le brouillon ou ouvre un lien Gmail prérempli.
@@ -305,3 +312,14 @@ export async function api<T>(path: string, options: { method?: string; body?: un
 
 // Au démarrage : const { user } = await api<{ user: User }>("/auth/me");  (401 → page de connexion)
 ```
+
+
+### Refus d'envoi sur `POST /message` (actif seulement quand l'application des niveaux sera activée)
+
+| Statut | `code` | Sens |
+|---|---|---|
+| 409 | `grant_required` | Autorisation manquante, aucun outil à effet de bord lancé : le message est retenu (10 min). Contient `operation_id`, `provider`, `missing`, `resumable: true`, `content_kept` (faux en mode privé : le navigateur renverra le texte). |
+| 409 | `grant_required_not_resumable` | Un outil à effet de bord a déjà tourné (`tools`) : aucune reprise automatique, l'utilisateur vérifie le résultat puis renvoie son message. `resumable: false`. |
+| 409 | `operation_uncertain` | Un outil à effet de bord n'a pas fini (résultat incertain) : même règle, avec demande explicite de vérifier avant de réessayer. |
+| 403 | `privacy_blocked` | Le niveau (Strict) interdit cet envoi. |
+| 503 | `model_unavailable` | Inchangé, y compris avec `PRIVACY_BLOCK_ALL=1`. |

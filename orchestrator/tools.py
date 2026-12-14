@@ -1,4 +1,5 @@
 import os
+import operation
 import privacy
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -80,13 +81,20 @@ class Tool:
     # Catégorie de données que l'outil manipule (privacy.TOOL_CATEGORIES). OBLIGATOIRE : fixée dans le code,
     # jamais par le modèle ; elle sert à étiqueter l'échange et, plus tard, à autoriser l'envoi des données.
     category: Optional[str] = None
+    # Vrai seulement pour un outil de pure lecture, sans aucun effet de bord : une opération interrompue peut alors
+    # être reprise depuis le début sans risque de doublon. Faux par défaut : un nouvel outil n'est jamais rejoué.
+    replayable: bool = False
 
     def execute(self, args, user_id):
         """Exécute l'outil. Un outil « needs_user » reçoit l'utilisateur, jamais fourni par le modèle."""
         privacy.mark(self.category)  # la donnée est réellement utilisée, même si l'outil échoue ensuite
+        mark = None if self.replayable else operation.start(self.name)  # incertain tant que l'outil n'a pas fini
         if not self.needs_user:
-            return self.run(**args)
-        return self.run(**{k: v for k, v in args.items() if k != "user_id"}, user_id=user_id)
+            result = self.run(**args)
+        else:
+            result = self.run(**{k: v for k, v in args.items() if k != "user_id"}, user_id=user_id)
+        operation.finish(mark)
+        return result
 
     def summarize(self, args, user_id):
         """Texte décrivant l'action à confirmer."""
@@ -142,6 +150,8 @@ def time_field(dt):
 
 # --- Google Calendar ---------------------------------------------------------
 def calendar_service():
+    if privacy.block_all():  # interrupteur d'urgence : aucun échange avec Google Calendar
+        raise RuntimeError("envoi bloqué par l'interrupteur d'urgence (PRIVACY_BLOCK_ALL=1)")
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
@@ -319,6 +329,7 @@ def register_calendar_tools():
                 "required": ["date_debut"],
             },
             classification=READ,
+            replayable=True,
             roles=OWNER_ONLY,
             run=lire_agenda,
         )

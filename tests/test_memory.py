@@ -158,7 +158,7 @@ def test_le_prompt_du_secours_groq_contient_la_memoire(agent, memory, db, alice,
         seen["system"] = json["messages"][0]["content"]
         return Reply()
 
-    monkeypatch.setattr(agent.httpx, "post", fake_post)
+    monkeypatch.setattr(agent.transport.httpx, "post", fake_post)
     agent.groq_reply(alice, "Bonjour")
     assert "Je suis ingénieur" in seen["system"]
 
@@ -214,7 +214,7 @@ def test_oublier_l_element_d_un_autre_est_refuse(tools, memory, db, alice, frien
 @pytest.fixture
 def gemini_script(agent, monkeypatch):
     queue = []
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda model, contents, config: queue.pop(0))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda model, contents, config: queue.pop(0))
     return queue
 
 

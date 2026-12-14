@@ -1,27 +1,32 @@
 import hmac
 import logging
 import os
+import re
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, make_response, request
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
-from google.genai import errors
 
 import accounts
 import agent
 import creations
 import db
+import egress
+import operation
 import files
 import briefing
 import formatting
+import history_gate
 import journal
 import mail
 import memory
 import privacy
 import privacy_store
+import private_purge
 import providers
 import agenda
 import commercial
@@ -31,6 +36,7 @@ import quote_pdf
 import tasks
 import timezones
 import tools
+import transport
 import prodcheck
 import push_delivery
 import push_store
@@ -64,7 +70,9 @@ TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
 MAX_INPUT_CHARS = 4000
 
 PURGE_INTERVAL_SECONDS = 3600
+PURGE_RETRY_SECONDS = 60  # après un échec, nouvel essai au plus tôt dans 1 minute (pas à chaque message)
 _last_purge = 0.0
+_purge_retry_at = 0.0
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = files.MAX_FILE_BYTES + 1024 * 1024  # un envoi de fichier ; les requêtes JSON sont bien plus petites
@@ -88,22 +96,25 @@ def body():
 
 
 def maybe_purge():
-    """Supprime l'historique trop ancien, au plus une fois par heure et par processus."""
-    global _last_purge
+    """Nettoyage opportuniste, à l'arrivée d'un message. Le contexte privé a son propre minuteur (toutes les 5 minutes) ;
+    le reste (conversations, tâches…) au plus une fois par heure et par processus. Le minuteur n'avance qu'après un succès."""
+    global _last_purge, _purge_retry_at
+    private_purge.run_if_due()  # ne lève jamais
     now = time.monotonic()
-    if _last_purge and now - _last_purge < PURGE_INTERVAL_SECONDS:
+    if (_last_purge and now - _last_purge < PURGE_INTERVAL_SECONDS) or now < _purge_retry_at:
         return
-    _last_purge = now
     try:
         result = db.purge_history()
         privacy_store.purge_expired()
     except Exception:
+        _purge_retry_at = now + PURGE_RETRY_SECONDS
         log.exception("echec de la purge de l'historique")
         return
-    if result["chats"] or result["private"] or result["tasks"] or result.get("events") or result.get("files"):
+    _last_purge = now
+    if result["chats"] or result["tasks"] or result.get("events") or result.get("files"):
         log.info(
-            "Purge : %s conversation(s), %s contexte(s) privé(s), %s tâche(s) close(s), %s rendez-vous passé(s)",
-            result["chats"], result["private"], result["tasks"], result.get("events", 0),
+            "Purge : %s conversation(s), %s tâche(s) close(s), %s rendez-vous passé(s)",
+            result["chats"], result["tasks"], result.get("events", 0),
         )
 
 
@@ -228,6 +239,13 @@ def open_session(response, token):
 
 @app.get("/health")
 def health():
+    # Battement de cœur du healthcheck Docker (toutes les 10 s) : sert aussi de filet au nettoyage du contexte privé quand
+    # personne n'écrit et que push_worker est arrêté. La santé n'en dépend JAMAIS : la purge est lancée en arrière-plan
+    # (au plus un fil à la fois, bornée à quelques secondes), n'est pas attendue, et ses erreurs sont déjà journalisées.
+    try:
+        private_purge.run_in_background_if_due()
+    except Exception:  # noqa: BLE001
+        pass
     return jsonify(status="ok")
 
 
@@ -316,7 +334,7 @@ def store_exchange(user_id, private, chat_id, user_message, bot_reply, attachmen
     data_classes / engine : catégories de données réellement utilisées et moteur qui a répondu, calculés par
     le serveur (privacy.collect) ; None = inconnu, traité comme sensible."""
     if private:
-        db.save_private_exchange(user_id, user_message, bot_reply)
+        db.save_private_exchange(user_id, user_message, bot_reply, data_classes)
         return None
     return db.save_exchange(user_id, user_message, bot_reply, chat_id, attachments, reply_files, data_classes, engine)
 
@@ -327,6 +345,12 @@ def message():
     user, error = authenticate(data)
     if error:
         return error
+    return run_message(user, data)
+
+
+def run_message(user, data, operation_id=None, quota_reserved=False, effect_sink=None, lease_guard=None):
+    """Traite un message. `operation_id` et `quota_reserved` ne servent qu'à la reprise d'un message retenu :
+    mêmes autorisations « message », et quota déjà compté la première fois."""
     user_id, role = user["id"], user["role"]
 
     text = (data.get("text") or "").strip() if isinstance(data.get("text"), (str, type(None))) else ""
@@ -358,19 +382,23 @@ def message():
     prepared = files.prepare(attached_rows, can_see=is_owner, budget=files.MAX_MESSAGE_TEXT if is_owner else files.TESTER_MESSAGE_TEXT) if attached_rows else None
 
     made = []
+    history_masked = 0
     classes, engine = None, None  # étiquette inconnue tant qu'elle n'a pas été calculée (sensible par prudence)
     if agent.is_undo_request(text):
         reply, pending = agent.propose_undo(user_id)
     else:
         user_calls, user_tokens = user_limits(role)
         try:
-            db.reserve_quota(user_id, user_calls, user_tokens, MAX_CALLS_PER_DAY, MAX_TOKENS_PER_DAY)
+            if not quota_reserved:
+                db.reserve_quota(user_id, user_calls, user_tokens, MAX_CALLS_PER_DAY, MAX_TOKENS_PER_DAY)
         except db.QuotaExceeded as exc:
             return jsonify(error="plafond journalier atteint", code="quota_exceeded", scope=exc.scope), 429
 
         spoken_token = agent.SPOKEN.set(data.get("voice") is True)
         box_token = creations.begin(file_storage_cap(role), web=from_web())
         privacy_tokens = privacy.begin()
+        egress_token = egress.begin(user_id, role, chat_id=chat_id, operation_id=operation_id)
+        operation_token = operation.begin(effect_sink, lease_guard)  # outils à effet de bord lancés pendant cette opération
         if attached_rows:
             privacy.mark(privacy.FICHIER)  # le contenu des fichiers joints entre dans le contexte du modèle
         chat_started = time.monotonic()
@@ -379,11 +407,15 @@ def message():
             reply, tokens, pending = agent.chat(
                 user_id, text, role, chat_id=chat_id, private=private, **extra
             )
+        except operation.LeaseLost:
+            return lease_lost_response()
         except agent.ProviderQuotaExceeded:
             return jsonify(error="capacite du service atteinte", code="capacity_reached"), 503
+        except agent.SendBlocked as exc:
+            return send_refused_response(user_id, exc, text, file_ids, data.get("voice") is True, chat_id, private)
         except agent.LLMUnavailable:
             return jsonify(error="modele indisponible", code="model_unavailable"), 503
-        except errors.APIError as exc:
+        except transport.errors.APIError as exc:
             log.error(
                 "Erreur Gemini non temporaire (code=%s, statut=%s) : %s",
                 exc.code, exc.status, exc.message,
@@ -393,10 +425,13 @@ def message():
             log.exception("echec de l'appel au modele")
             return jsonify(error="service indisponible"), 502
         finally:
+            operation.end(operation_token)
             agent.SPOKEN.reset(spoken_token)
             made = creations.collect()
             creations.end(box_token)
             classes, engine = privacy.collect()
+            history_masked = privacy.history_masked()
+            egress.end(egress_token)
             privacy.end(privacy_tokens)
         if data.get("voice") is True:
             log.info("réponse orale : %d ms de réflexion", int((time.monotonic() - chat_started) * 1000))
@@ -411,6 +446,11 @@ def message():
     elif reply != agent.EMPTY_REPLY:
         reply = formatting.clean_reply(reply) or agent.EMPTY_REPLY
     sent = [files.public(r) for r in attached_rows]
+    if lease_guard is not None:  # reprise : un ancien traitement dont le bail est perdu n'enregistre rien (pas de doublon)
+        try:
+            lease_guard()
+        except operation.LeaseLost:
+            return lease_lost_response()
     if reply != agent.EMPTY_REPLY:
         chat_id = store_exchange(user_id, private, chat_id, text, reply, sent, made, classes, engine)
         if private:
@@ -418,7 +458,202 @@ def message():
         elif attached_rows:
             db.mark_files_attached(user_id, [r["id"] for r in attached_rows])
 
-    return jsonify(reply=reply, pending=pending, chat_id=chat_id, private=private, files=made)
+    return jsonify(
+        reply=reply, pending=pending, chat_id=chat_id, private=private, files=made, history_masked=history_masked
+    )
+
+
+def lease_lost_response():
+    return jsonify(
+        error="Cette reprise a été remplacée par une autre : ce traitement s'est arrêté, rien de plus n'a été envoyé ni enregistré.",
+        code="resume_lost",
+    ), 409
+
+
+class LeaseKeeper:
+    """Renouvelle le bail d'une reprise tant que son traitement est vivant (fil d'arrière-plan, arrêté à la fin).
+
+    Un arrêt brutal du processus arrête aussi ce fil : le bail expire alors et la reprise sûre prend le relais."""
+
+    def __init__(self, user_id, operation_id, claim):
+        self.args = (user_id, operation_id, claim)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="lease-keeper", daemon=True)
+
+    def run(self):
+        while not self.stopped.wait(privacy.HELD_LEASE_RENEW.total_seconds()):
+            try:
+                if not privacy_store.touch_lease(*self.args):
+                    return  # propriété perdue : les points de contrôle arrêteront le traitement
+            except Exception:  # noqa: BLE001
+                log.warning("renouvellement du bail impossible")
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stopped.set()
+        return False
+
+
+def standalone_refusal(user, kind, provider, segments, operation_id, chat_id=None, fp=None):
+    """Contrôle d'envoi AVANT un quota, pour une demande sans conversation (courrier, voix). Rien n'est consommé.
+
+    Retourne une réponse de refus, ou None si l'envoi peut être tenté (application inactive, interrupteur d'urgence :
+    c'est alors gate() qui refuse, avec les réponses habituelles). Autorisation manquante : l'opération est retenue
+    SANS CONTENU (10 minutes) pour que l'autorisation « message » puisse être donnée ; le site renvoie ensuite la
+    même demande avec `operation_id`. Ce n'est pas une reprise automatique."""
+    token = egress.begin(user["id"], user["role"], chat_id=chat_id, operation_id=operation_id)
+    try:
+        refusal = egress.preflight(provider, segments)
+    finally:
+        egress.end(token)
+    if refusal is None:
+        return None
+    label = providers.get(provider).label if providers.get(provider) else provider
+    missing = list(refusal.missing)
+    if refusal.code == "provider":
+        return jsonify(error="Ce service n'est pas disponible pour ce compte : rien n'a été envoyé.",
+                       code="provider_unavailable", provider=provider), 403
+    if refusal.code == "blocked":
+        return jsonify(error="Ton niveau de confidentialité n'autorise pas cet envoi : rien n'a été envoyé.",
+                       code="privacy_blocked", provider=provider, missing=missing), 403
+    if refusal.code != "grant_required":
+        return jsonify(error="envoi impossible", code="privacy_blocked", provider=provider), 403
+    try:
+        privacy_store.hold_message(user["id"], chat_id, operation_id, dict(
+            kind=kind, provider=provider, missing=missing, private=True, quota_reserved=False, content_kept=False, fp=fp,
+        ))
+    except Exception:
+        log.exception("opération impossible à retenir")
+        return jsonify(error="service indisponible"), 502
+    db.audit(user["id"], "privacy_held", None, dict(kind=kind, provider=provider, missing=missing, operation_id=operation_id, outcome="held"))
+    return jsonify(
+        error="Autorisation requise avant d'envoyer ce texte à %s." % label, code="grant_required", resumable=False,
+        retry_with_operation_id=True, content_kept=False, provider=provider, missing=missing, operation_id=operation_id,
+        chat_id=chat_id,
+        expires_in_seconds=int(privacy.HELD_MESSAGE_TTL.total_seconds()),
+    ), 409
+
+
+def standalone_bind(user, kind, operation_id, supplied, text):
+    """Lie l'identifiant d'opération au texte : (identifiant, fourni ?, empreinte, réponse d'erreur ou None).
+
+    Un identifiant inconnu, expiré ou déjà soldé repart pour une NOUVELLE demande (ses anciennes autorisations ne
+    comptent plus). Une opération retenue pour un autre texte est refusée : l'autorisation vaut pour ce texte-là."""
+    fp = privacy_store.fingerprint(kind, text)
+    if not supplied:
+        return operation_id, False, fp, None
+    info = privacy_store.held_info(user["id"], operation_id)
+    if info is None or info["kind"] != kind or info["fp"] is None:
+        return egress.new_operation_id(), False, fp, None
+    if not hmac.compare_digest(info["fp"], fp):
+        return operation_id, True, fp, (jsonify(
+            error="Cette autorisation a été donnée pour un autre texte : rien n'a été envoyé.", code="operation_text_changed"), 409)
+    return operation_id, True, fp, None
+
+
+def standalone_claim(user_id, operation_id, supplied, fp):
+    """Un seul envoi à la fois pour une opération retenue (prise atomique). Faux : déjà en cours ou disparue."""
+    return True if not supplied else privacy_store.claim_operation(user_id, operation_id, fp)
+
+
+def standalone_finish(user_id, operation_id, supplied, succeeded):
+    """Fin d'une demande sans conversation : succès = opération soldée (autorisations « message » révoquées) ;
+    échec = l'opération redevient disponible pour un nouvel essai sur le même texte."""
+    if succeeded:
+        standalone_done(user_id, operation_id, supplied)
+    elif supplied:
+        try:
+            privacy_store.release_operation(user_id, operation_id)
+        except Exception:
+            log.exception("opération non libérée")
+
+
+def standalone_done(user_id, operation_id, supplied):
+    """Une demande sans conversation a abouti : l'opération retenue est soldée et ses autorisations « message » cessent
+    de valoir (un identifiant ne permet pas de renvoyer un autre texte sans nouvelle autorisation)."""
+    try:
+        if supplied:
+            privacy_store.take_held(user_id, operation_id)
+        privacy_store.revoke_operation(user_id, operation_id)
+    except Exception:
+        log.exception("opération non soldée")
+
+
+def standalone_operation_id(data):
+    """(identifiant, fourni ?) ; None si l'identifiant fourni est invalide."""
+    supplied = data.get("operation_id")
+    if supplied is None:
+        return egress.new_operation_id(), False
+    if isinstance(supplied, str) and OPERATION_ID.match(supplied):
+        return supplied, True
+    return None, True
+
+
+def send_refused_response(user_id, exc, text, file_ids, voice, chat_id, private):
+    """Réponse quand la passerelle a refusé un envoi (appelée dans le contexte de l'opération interrompue).
+
+    - interrupteur d'urgence ou refus inattendu : « modèle indisponible » comme avant ;
+    - niveau qui interdit l'envoi : 403 ;
+    - autorisation manquante : si aucun outil non rejouable n'a tourné, le message est retenu (10 min au plus) et
+      pourra être repris ; sinon JAMAIS de reprise automatique, et si un résultat est incertain on le dit.
+    """
+    unavailable = (jsonify(error="modele indisponible", code="model_unavailable"), 503)
+    refusal = exc.refusal
+    if refusal is None or privacy.block_all():
+        return unavailable
+    provider = refusal.provider
+    label = providers.get(provider).label if providers.get(provider) else provider
+    missing = list(refusal.missing)
+    if refusal.code == "blocked" and missing:
+        return jsonify(
+            error="Ton niveau de confidentialité n'autorise pas cet envoi : rien n'a été envoyé.",
+            code="privacy_blocked", provider=provider, missing=missing,
+        ), 403
+    if refusal.code != "grant_required":
+        return unavailable
+    effects = operation.summary()
+    operation_id = egress.current().operation_id
+    base = dict(provider=provider, missing=missing, operation_id=operation_id)
+    if effects["started"]:
+        uncertain = bool(effects["uncertain"])
+        db.audit(user_id, "privacy_held", None, dict(
+            base, outcome="uncertain" if uncertain else "not_resumable", tools=effects["started"],
+        ))
+        if uncertain:
+            error = ("FOX a été interrompu pendant l'exécution de « %s » : le résultat est incertain. Vérifie-le "
+                     "avant de réessayer. Rien d'autre n'a été envoyé à %s." % (", ".join(effects["uncertain"]), label))
+        else:
+            error = ("FOX avait déjà exécuté « %s » avant d'avoir besoin de ton autorisation pour %s. Il ne reprend "
+                     "pas automatiquement : vérifie le résultat, puis renvoie ton message si besoin." % (", ".join(effects["started"]), label))
+        return jsonify(
+            error=error, code="operation_uncertain" if uncertain else "grant_required_not_resumable",
+            resumable=False, tools=effects["started"], **base,
+        ), 409
+    # Mode privé : le serveur ne garde AUCUN contenu (seulement de quoi valider l'autorisation) ; le navigateur renvoie
+    # le message à la reprise. Sinon le message est gardé 10 minutes au plus, pour la reprise.
+    settings = privacy_store.get_settings(user_id)
+    if privacy.decide(settings["level"], privacy.TEXTE_LIBRE, settings["consented"]) == privacy.BLOCKED:
+        return jsonify(  # Strict : jamais de contenu retenu, même si une autre règle a conduit ici
+            error="Ton niveau de confidentialité n'autorise pas cet envoi : rien n'a été envoyé.",
+            code="privacy_blocked", provider=provider, missing=missing,
+        ), 403
+    payload = dict(provider=provider, missing=missing, private=private, quota_reserved=True, content_kept=not private)
+    if not private:
+        payload.update(text=text, files=file_ids, voice=voice)
+    try:
+        privacy_store.hold_message(user_id, chat_id, operation_id, payload)
+    except Exception:
+        log.exception("message impossible à retenir")
+        return unavailable
+    db.audit(user_id, "privacy_held", None, dict(base, outcome="held"))
+    return jsonify(
+        error="Autorisation requise avant d'envoyer ce message à %s." % label, code="grant_required",
+        resumable=True, content_kept=not private,
+        expires_in_seconds=int(privacy.HELD_MESSAGE_TTL.total_seconds()), **base,
+    ), 409
 
 
 def decide(action_id, confirm):
@@ -621,6 +856,8 @@ def private_mode():
     if not isinstance(on, bool):
         return jsonify(error="on doit être true ou false"), 400
     db.set_private(user["id"], on)
+    if on:  # mode privé : plus aucun texte de message retenu côté serveur
+        privacy_store.strip_held_content(user["id"])
     db.audit(user["id"], "private_on" if on else "private_off", None, {})
     return jsonify(private=on)
 
@@ -1437,7 +1674,7 @@ def privacy_payload(user):
         enforcement_notice=None if privacy.ENFORCEMENT_ACTIVE else (
             "Les niveaux sont enregistrés mais pas encore appliqués. Pour l'instant, FOX envoie tes messages à "
             "Gemini (propriétaire) ou à Groq (testeurs) comme avant, quel que soit le niveau. L'application arrive "
-            "avec la phase 1c."
+            "avec la phase 1d."
         ),
         level=saved["level"],
         levels=[
@@ -1502,6 +1739,8 @@ def privacy_settings_set():
     if not changes:
         return jsonify(error="aucun réglage à modifier"), 400
     privacy_store.save_settings(user["id"], **changes)
+    if changes.get("level") == "strict":  # Strict : le serveur ne garde aucun message en attente d'une reprise
+        privacy_store.cancel_held(user["id"])
     db.audit(user["id"], "privacy_settings", None, changes)
     return jsonify(privacy_payload(user))
 
@@ -1535,9 +1774,10 @@ def privacy_info():
             note="Ces garanties sont celles déclarées dans la configuration de ce serveur par son administrateur.",
         ),
         tracking=dict(
-            active=False,
-            notice="Le suivi des envois commence avec la phase 1c. Les envois ne sont pas encore tracés : FOX envoie "
-                   "tes messages aux fournisseurs comme avant, sans en garder la liste ici.",
+            active=True,
+            notice="Chaque envoi à un fournisseur est noté ici : qui, quelles catégories de données, quand. Jamais le "
+                   "contenu. Tant que les niveaux ne sont pas appliqués, la liste dit seulement ce qui a été envoyé et ce "
+                   "que les règles auraient décidé.",
         ),
         categories=[
             dict(id="texte_libre", label="Ce que tu écris ou dis"),
@@ -1547,6 +1787,293 @@ def privacy_info():
             dict(id="voix", label="Texte lu à voix haute par un service de synthèse"),
         ],
     )
+
+
+# --- Autorisations d'envoi et messages retenus -------------------------------------------------
+MAX_ACTIVE_GRANTS = 100
+OPERATION_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def grant_json(grant):
+    return dict(
+        id=grant["id"], provider=grant["provider"], category=grant["category"], scope=grant["scope"],
+        chat_id=grant["chat_id"], file_id=None if grant["file_id"] is None else str(grant["file_id"]),
+        created_at=grant["created_at"].isoformat(), expires_at=grant["expires_at"].isoformat(),
+    )
+
+
+def held_json(held):
+    return dict(
+        operation_id=held["operation_id"], chat_id=held["chat_id"], provider=held["provider"],
+        missing=held["missing"] or [], created_at=held["created_at"].isoformat(), expires_at=held["expires_at"].isoformat(),
+        kind=held.get("kind", "message"),
+    )
+
+
+SEND_OUTCOMES = {
+    "allowed": "autorisé", "observed_allowed": "envoyé (aucune règle appliquée)",
+    "observed_would_need_grant": "envoyé (une autorisation aurait été demandée)",
+    "observed_would_block": "envoyé (ton niveau l'aurait interdit)",
+    "observed_no_context": "envoyé (origine non identifiée)", "blocked_kill_switch": "bloqué (interrupteur d'urgence)",
+}
+
+
+@app.get("/privacy/sends")
+def privacy_sends():
+    """Derniers envois à des fournisseurs externes : métadonnées seulement (fournisseur, catégories, résultat)."""
+    user, error = chat_auth()
+    if error:
+        return error
+    if refused := privacy_web_only(user):
+        return refused
+    try:
+        limit = max(1, min(int(request.args.get("limit", 30)), 100))
+    except ValueError:
+        limit = 30
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT created_at, details FROM audit_log WHERE user_id = %s AND event = 'egress' ORDER BY id DESC LIMIT %s",
+            (user["id"], limit),
+        )
+        rows = cur.fetchall()
+    sends = []
+    for created_at, details in rows:
+        provider = providers.get(details.get("provider"))
+        outcome = str(details.get("outcome", ""))
+        sends.append(dict(
+            at=created_at.isoformat(), provider=details.get("provider"), label=provider.label if provider else details.get("provider"),
+            categories=list(details.get("categories") or []), outcome=outcome,
+            outcome_label=SEND_OUTCOMES.get(outcome, outcome), segments=details.get("segments", 0),
+            applied=not outcome.startswith("observed"),
+        ))
+    return jsonify(sends=sends, enforcement_active=privacy.ENFORCEMENT_ACTIVE)
+
+
+@app.get("/privacy/grants")
+def privacy_grants_list():
+    """Autorisations actives et messages en attente d'autorisation : métadonnées seulement, jamais de contenu."""
+    user, error = chat_auth()
+    if error:
+        return error
+    if refused := privacy_web_only(user):  # comme toute la section : jamais via le jeton de service du bot
+        return refused
+    return jsonify(
+        grants=[grant_json(g) for g in privacy_store.list_active(user["id"])],
+        held=[held_json(h) for h in privacy_store.list_held(user["id"])],
+    )
+
+
+@app.post("/privacy/grants")
+def privacy_grants_create():
+    """Crée une autorisation. Action explicite de l'utilisateur depuis le site : jamais décidée par le modèle ni le bot.
+
+    « message » : seulement pour un message retenu de cet utilisateur, pour ce fournisseur et une catégorie manquante.
+    « conversation » : pour une conversation de cet utilisateur (12 heures au plus, durée fixée par le serveur).
+    """
+    data = body()
+    user, error = authenticate(data)
+    if error:
+        return error
+    if refused := privacy_web_only(user):
+        return refused
+    provider, category, scope = data.get("provider"), data.get("category"), data.get("scope")
+    chat_id, file_id, operation_id = data.get("chat_id"), data.get("file_id"), data.get("operation_id")
+    if not all(isinstance(v, str) for v in (provider, category, scope)):
+        return jsonify(error="provider, category et scope sont requis"), 400
+    if not providers.allowed_for_role(provider, user["role"]):
+        return jsonify(error="fournisseur indisponible pour ce compte"), 400
+    if chat_id is not None and (isinstance(chat_id, bool) or not isinstance(chat_id, int)):
+        return jsonify(error="chat_id invalide"), 400
+    if file_id is not None:
+        try:
+            file_id = str(uuid.UUID(str(file_id)))
+        except ValueError:
+            return jsonify(error="identifiant de fichier invalide"), 400
+    if operation_id is not None and not (isinstance(operation_id, str) and OPERATION_ID.match(operation_id)):
+        return jsonify(error="identifiant d'opération invalide"), 400
+    if len(privacy_store.list_active(user["id"])) >= MAX_ACTIVE_GRANTS:
+        return jsonify(error="trop d'autorisations actives : révoque-en avant d'en créer", code="too_many_grants"), 429
+    if scope == "message":
+        held = privacy_store.held_info(user["id"], operation_id) if operation_id else None
+        if held is None:
+            return jsonify(error="aucun message en attente pour cette opération", code="held_not_found"), 404
+        if provider != held["provider"] or category not in held["missing"]:
+            return jsonify(error="cette autorisation ne correspond pas à ce qui est demandé pour ce message"), 400
+        chat_id = held["chat_id"]
+    try:
+        grant_id = privacy_store.create_grant(
+            user["id"], provider, category, scope, chat_id=chat_id, file_id=file_id, operation_id=operation_id,
+        )
+    except privacy_store.GrantError as exc:
+        return jsonify(error=str(exc)), 400
+    db.audit(user["id"], "privacy_grant", None, dict(
+        grant_id=grant_id, provider=provider, category=category, scope=scope, chat_id=chat_id, file_id=file_id,
+    ))
+    grant = next(g for g in privacy_store.list_active(user["id"]) if g["id"] == grant_id)
+    return jsonify(grant=grant_json(grant)), 201
+
+
+@app.delete("/privacy/grants/<int:grant_id>")
+def privacy_grants_revoke(grant_id):
+    user, error = authenticate(body())
+    if error:
+        return error
+    if refused := privacy_web_only(user):
+        return refused
+    if not privacy_store.revoke(user["id"], grant_id):
+        return jsonify(error="autorisation introuvable"), 404
+    db.audit(user["id"], "privacy_grant_revoked", None, dict(grant_id=grant_id))
+    return jsonify(revoked=1)
+
+
+@app.post("/privacy/grants/revoke-all")
+def privacy_grants_revoke_all():
+    user, error = authenticate(body())
+    if error:
+        return error
+    if refused := privacy_web_only(user):
+        return refused
+    count = privacy_store.revoke_all(user["id"])
+    db.audit(user["id"], "privacy_grant_revoked", None, dict(all=True, count=count))
+    return jsonify(revoked=count)
+
+
+def held_operation_id(operation_id):
+    if not OPERATION_ID.match(operation_id):
+        return jsonify(error="identifiant d'opération invalide"), 400
+    return None
+
+
+def resume_response(response, text=None, code=None):
+    """Réponse de reprise enrichie du texte du message quand le serveur l'a gardé : jamais de perte silencieuse."""
+    response = make_response(response)
+    payload = response.get_json(silent=True)
+    if isinstance(payload, dict) and text is not None:
+        payload["message_text"] = text
+        response = make_response(jsonify(payload), response.status_code)
+    return response
+
+
+def uncertain_response(info, text):
+    """Reprise impossible sans risque de doublon : un effet de bord a eu lieu (ou a peut-être eu lieu)."""
+    effects = info["payload"].get("effects") or []
+    names = ", ".join(e["tool"] for e in effects) or "?"
+    undone = [e["tool"] for e in effects if not e.get("done")]
+    if undone:
+        error = ("Interruption pendant l'exécution de « %s » : le résultat est incertain. FOX ne relance rien "
+                 "automatiquement. Vérifie le résultat avant de réessayer." % ", ".join(undone))
+        code = "operation_uncertain"
+    else:
+        error = ("FOX avait déjà exécuté « %s » avant d'être interrompu. Il ne reprend pas automatiquement : vérifie "
+                 "le résultat, puis renvoie ton message si besoin." % names)
+        code = "grant_required_not_resumable"
+    return resume_response((jsonify(error=error, code=code, resumable=False, tools=[e["tool"] for e in effects]), 409), text)
+
+
+@app.post("/privacy/held/<operation_id>/resume")
+def privacy_held_resume(operation_id):
+    """Reprend un message retenu une fois les autorisations données. Réservé au site.
+
+    Atomique et sans perte silencieuse : la reprise est « prise » par un verrou de ligne (état `processing` avec bail),
+    le message reste en base jusqu'à l'issue. Deux reprises simultanées : une seule aboutit, l'autre reçoit
+    `resume_in_progress`. Chaque outil à effet de bord est noté en base AVANT son lancement : après un arrêt du serveur,
+    une reprise sans effet noté repart de zéro ; avec un effet noté, elle devient `operation_uncertain` et n'est JAMAIS
+    relancée. Une panne sans effet laisse le message en attente (réessayable) ; une nouvelle autorisation manquante le
+    retient de nouveau (même identifiant). Mode privé : le client renvoie le texte dans la requête.
+    """
+    data = body()
+    user, error = authenticate(data)
+    if error:
+        return error
+    if refused := privacy_web_only(user):
+        return refused
+    if bad := held_operation_id(operation_id):
+        return bad
+    user_id = user["id"]
+    not_found = (jsonify(error="ce message n'est plus en attente (expiré, annulé ou déjà repris)", code="held_not_found"), 404)
+    info = privacy_store.held_info(user_id, operation_id)
+    if info is None:
+        return not_found
+    if info["kind"] != "message":  # courrier, voix : pas de reprise automatique, le site renvoie la demande
+        return jsonify(error="Cette opération ne se reprend pas toute seule : renvoie ta demande avec cet identifiant.",
+                       code="not_resumable_kind"), 400
+    settings = privacy_store.get_settings(user_id)
+    if privacy.decide(settings["level"], privacy.TEXTE_LIBRE, settings["consented"]) == privacy.BLOCKED:
+        privacy_store.cancel_held(user_id)  # Strict : rien n'est gardé, rien n'est envoyé
+        return jsonify(error="Ton niveau de confidentialité n'autorise pas cet envoi : rien n'a été envoyé.",
+                       code="privacy_blocked"), 403
+    if not info["content_kept"] and not isinstance(data.get("text"), str):
+        return jsonify(error="Mode privé : renvoie le texte du message pour le reprendre.", code="message_required"), 400
+    if info["state"] == "held":
+        covered = privacy_store.covered_categories(user_id, info["provider"], operation_id=operation_id, chat_id=info["chat_id"])
+        still = [c for c in info["missing"] if c != "fichier" and c not in covered]
+        if still:  # rien n'est pris : le message reste en attente
+            return jsonify(
+                error="Il manque encore une autorisation.", code="grant_required", resumable=True,
+                provider=info["provider"], missing=still, operation_id=operation_id,
+            ), 409
+    status, claimed = privacy_store.claim_held(user_id, operation_id)
+    if status == "missing":
+        return not_found
+    if status == "in_progress":
+        return jsonify(error="Cette reprise est déjà en cours.", code="resume_in_progress"), 409
+    kept_text = (claimed["payload"].get("text") if claimed and info["content_kept"] else None)
+    if status == "uncertain":
+        return uncertain_response(claimed, kept_text)
+    claim, payload = claimed["claim"], claimed["payload"]
+    if info["content_kept"]:
+        resumed = {"text": payload.get("text"), "files": payload.get("files") or [], "voice": payload.get("voice") is True}
+    else:
+        resumed = {"text": data.get("text"), "files": data.get("files") or [], "voice": data.get("voice") is True}
+    resumed["chat_id"] = claimed["chat_id"]
+
+    def sink(kind, tool, index):
+        privacy_store.record_effect(user_id, operation_id, claim, kind, tool, index)
+
+    db.audit(user_id, "privacy_held", None, dict(operation_id=operation_id, outcome="resumed", provider=payload.get("provider")))
+    def guard():
+        if not privacy_store.touch_lease(user_id, operation_id, claim):  # contrôle ET renouvellement atomiques
+            raise operation.LeaseLost()
+
+    try:
+        with LeaseKeeper(user_id, operation_id, claim):  # renouvelle le bail tant que ce traitement est vivant
+            response = make_response(run_message(
+                user, resumed, operation_id=operation_id, quota_reserved=payload.get("quota_reserved") is True,
+                effect_sink=sink, lease_guard=guard,
+            ))
+    except Exception:  # noqa: BLE001 - un arrêt brutal (non-Exception) laisse « processing » pour la reprise sûre
+        log.exception("reprise en échec")
+        response = make_response(jsonify(error="service indisponible"), 502)
+    ours = privacy_store.held_ours(user_id, operation_id, claim)
+    if ours is None:  # nouvelle retenue (autorisation manquante), ou ligne disparue : la réponse dit déjà tout
+        return response
+    effects = ours["payload"].get("effects") or []
+    if response.status_code == 200:
+        privacy_store.finish_held(user_id, operation_id, claim, "delete")
+        return response
+    if response.status_code == 403:  # niveau devenu Strict pendant la reprise : on ne garde rien
+        privacy_store.finish_held(user_id, operation_id, claim, "delete")
+        return response
+    if effects:  # un effet de bord a eu lieu ou peut avoir eu lieu : jamais relancé ; le texte est rendu à l'utilisateur
+        privacy_store.finish_held(user_id, operation_id, claim, "uncertain")
+        return uncertain_response(ours, kept_text if info["content_kept"] else None)
+    privacy_store.finish_held(user_id, operation_id, claim, "release")  # panne sans effet : le message reste réessayable
+    return resume_response(response, kept_text)
+
+
+@app.post("/privacy/held/<operation_id>/cancel")
+def privacy_held_cancel(operation_id):
+    user, error = authenticate(body())
+    if error:
+        return error
+    if refused := privacy_web_only(user):
+        return refused
+    if bad := held_operation_id(operation_id):
+        return bad
+    if privacy_store.cancel_held(user["id"], operation_id) == 0:
+        return jsonify(error="ce message n'est plus en attente", code="held_not_found"), 404
+    db.audit(user["id"], "privacy_held", None, dict(operation_id=operation_id, outcome="cancelled"))
+    return jsonify(cancelled=1)
 
 
 # --- Notifications push (rappels hors onglet) -------------------------------------------------
@@ -1626,29 +2153,60 @@ def mail_endpoint(field, operation, audit_event):
         return None, (jsonify(error=f"{field} est requis"), 400)
     if len(text) > MAX_INPUT_CHARS:
         return None, (jsonify(error="texte trop long"), 413)
-    user_calls, user_tokens = user_limits(user["role"])
+    operation_id, supplied = standalone_operation_id(data)
+    if operation_id is None:
+        return None, (jsonify(error="identifiant d'opération invalide"), 400)
+    provider = "gemini" if user["role"] == "owner" else "groq"  # même routage que agent.complete
+    operation_id, supplied, fp, mismatch = standalone_bind(user, "mail", operation_id, supplied, text)
+    if mismatch:
+        return None, mismatch
+    if refused := standalone_refusal(user, "mail", provider, [egress.Segment(privacy.TEXTE_LIBRE)], operation_id, fp=fp):
+        return None, refused
+    if not standalone_claim(user["id"], operation_id, supplied, fp):
+        return None, (jsonify(error="Cette opération est déjà en cours.", code="resume_in_progress"), 409)
+    settled = False
     try:
-        db.reserve_quota(user["id"], user_calls, user_tokens, MAX_CALLS_PER_DAY, MAX_TOKENS_PER_DAY)
-    except db.QuotaExceeded as exc:
-        return None, (jsonify(error="plafond journalier atteint", code="quota_exceeded", scope=exc.scope), 429)
-    try:
-        result, tokens = operation(user, text)
-    except mail.MailInputError as exc:
-        return None, (jsonify(error=str(exc)), 400)
-    except agent.ProviderQuotaExceeded:
-        return None, (jsonify(error="capacite du service atteinte", code="capacity_reached"), 503)
-    except agent.LLMUnavailable:
-        return None, (jsonify(error="modele indisponible", code="model_unavailable"), 503)
-    except errors.APIError as exc:
-        log.error("Erreur Gemini non temporaire (code=%s, statut=%s) : %s", exc.code, exc.status, exc.message)
-        return None, (jsonify(error="erreur modele", code="upstream_error", upstream_status=exc.code), 502)
-    except Exception:
-        log.exception("echec de l'operation e-mail")
-        return None, (jsonify(error="service indisponible"), 502)
-    if tokens:
-        db.add_tokens(user["id"], tokens)
-    db.audit(user["id"], audit_event, None, {})
-    return (user, result), None
+        user_calls, user_tokens = user_limits(user["role"])
+        try:
+            db.reserve_quota(user["id"], user_calls, user_tokens, MAX_CALLS_PER_DAY, MAX_TOKENS_PER_DAY)
+        except db.QuotaExceeded as exc:
+            return None, (jsonify(error="plafond journalier atteint", code="quota_exceeded", scope=exc.scope), 429)
+        privacy_tokens = privacy.begin()
+        egress_token = egress.begin(user["id"], user["role"], operation_id=operation_id)
+        privacy.mark(privacy.TEXTE_LIBRE)  # le texte collé est du texte libre de l'utilisateur
+        try:
+            result, tokens = operation(user, text)
+        except agent.SendBlocked as exc:
+            refusal = exc.refusal
+            if refusal is not None and refusal.code == "blocked" and refusal.missing and not privacy.block_all():
+                return None, (jsonify(error="Ton niveau de confidentialité n'autorise pas cet envoi : rien n'a été envoyé.",
+                                      code="privacy_blocked", provider=refusal.provider, missing=list(refusal.missing)), 403)
+            if refusal is not None and refusal.code == "grant_required" and not privacy.block_all():
+                return None, (jsonify(error="Une autorisation a changé pendant la demande : renvoie-la.", code="grant_required",
+                                      resumable=False, provider=refusal.provider, missing=list(refusal.missing)), 409)
+            return None, (jsonify(error="modele indisponible", code="model_unavailable"), 503)
+        except mail.MailInputError as exc:
+            return None, (jsonify(error=str(exc)), 400)
+        except agent.ProviderQuotaExceeded:
+            return None, (jsonify(error="capacite du service atteinte", code="capacity_reached"), 503)
+        except agent.LLMUnavailable:
+            return None, (jsonify(error="modele indisponible", code="model_unavailable"), 503)
+        except transport.errors.APIError as exc:
+            log.error("Erreur Gemini non temporaire (code=%s, statut=%s) : %s", exc.code, exc.status, exc.message)
+            return None, (jsonify(error="erreur modele", code="upstream_error", upstream_status=exc.code), 502)
+        except Exception:
+            log.exception("echec de l'operation e-mail")
+            return None, (jsonify(error="service indisponible"), 502)
+        finally:
+            egress.end(egress_token)
+            privacy.end(privacy_tokens)
+        settled = True
+        if tokens:
+            db.add_tokens(user["id"], tokens)
+        db.audit(user["id"], audit_event, None, {})
+        return (user, result), None
+    finally:
+        standalone_finish(user["id"], operation_id, supplied, settled)
 
 
 @app.post("/mail/draft")
@@ -1741,19 +2299,45 @@ def voice_speak():
     spoken = speech.clean_for_speech(text)
     if not spoken:
         return jsonify(error="rien à lire"), 400
-    if not db.reserve_voice_chars(user["id"], len(spoken), voice_limit(user["role"])):
-        return jsonify(error="plafond de voix atteint pour aujourd'hui", code="voice_quota"), 429
-    started = time.monotonic()
+    operation_id, supplied = standalone_operation_id(data)
+    if operation_id is None:
+        return jsonify(error="identifiant d'opération invalide"), 400
+    chain = speech.providers()
+    operation_id, supplied, fp, mismatch = standalone_bind(user, "voice", operation_id, supplied, spoken)
+    if mismatch:
+        return mismatch
+    segments, chat_id = history_gate.spoken_segments(user["id"], spoken, raw=text)
+    if chain and (refused := standalone_refusal(
+            user, "voice", "elevenlabs" if chain[0] == "elevenlabs" else "gemini_tts", segments, operation_id, chat_id, fp)):
+        return refused
+    if not standalone_claim(user["id"], operation_id, supplied, fp):
+        return jsonify(error="Cette opération est déjà en cours.", code="resume_in_progress"), 409
+    settled = False
     try:
-        audio, mimetype, provider = speech.synthesize_audio(
-            spoken, voice=speech.valid_voice(data.get("voice")) or db.get_voice_settings(user["id"])["voice"],
-        )
-    except speech.SpeechError as exc:
-        db.release_voice_chars(user["id"], len(spoken))
-        log.warning("synthèse vocale échouée (%s) : %s", exc.code, exc.message)
-        if exc.code == "busy":
-            return jsonify(error="la voix est saturée, réessayez dans un instant", code="voice_busy"), 429
-        return jsonify(error="la voix est indisponible pour le moment", code="voice_unavailable"), 502
-    elapsed = int((time.monotonic() - started) * 1000)
-    log.info("voix : %d caractères, %d ms, moteur %s", len(spoken), elapsed, provider)
-    return Response(audio, mimetype=mimetype, headers={"Cache-Control": "no-store", "X-Voice-Provider": provider, "X-Voice-Ms": str(elapsed)})
+        if not db.reserve_voice_chars(user["id"], len(spoken), voice_limit(user["role"])):
+            return jsonify(error="plafond de voix atteint pour aujourd'hui", code="voice_quota"), 429
+        started = time.monotonic()
+        egress_token = egress.begin(user["id"], user["role"], chat_id=chat_id, operation_id=operation_id)
+        try:
+            audio, mimetype, provider = speech.synthesize_audio(
+                spoken, voice=speech.valid_voice(data.get("voice")) or db.get_voice_settings(user["id"])["voice"],
+                segments=segments,
+            )
+        except speech.SpeechError as exc:
+            db.release_voice_chars(user["id"], len(spoken))
+            log.warning("synthèse vocale échouée (%s) : %s", exc.code, exc.message)
+            if exc.code == "blocked" and exc.refusal is not None and not privacy.block_all():
+                code = "privacy_blocked" if exc.refusal.code == "blocked" else "grant_required"
+                return jsonify(error="Envoi à la voix refusé : rien n'a été envoyé.", code=code,
+                               provider=exc.refusal.provider, missing=list(exc.refusal.missing)), 403 if code == "privacy_blocked" else 409
+            if exc.code == "busy":
+                return jsonify(error="la voix est saturée, réessayez dans un instant", code="voice_busy"), 429
+            return jsonify(error="la voix est indisponible pour le moment", code="voice_unavailable"), 502
+        finally:
+            egress.end(egress_token)
+        settled = True
+        elapsed = int((time.monotonic() - started) * 1000)
+        log.info("voix : %d caractères, %d ms, moteur %s", len(spoken), elapsed, provider)
+        return Response(audio, mimetype=mimetype, headers={"Cache-Control": "no-store", "X-Voice-Provider": provider, "X-Voice-Ms": str(elapsed)})
+    finally:
+        standalone_finish(user["id"], operation_id, supplied, settled)

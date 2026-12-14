@@ -7,14 +7,14 @@ import re
 import time
 from datetime import datetime
 
-import httpx
-from google import genai
-from google.genai import errors, types
-
 import db
+import egress
 import files
+import history_gate
 import memory
 import privacy
+import transport
+from transport import errors, types  # réexportés : seul transport.py parle aux fournisseurs
 import agenda_tools  # noqa: F401  (enregistre les outils de l'agenda interne)
 import creations  # noqa: F401  (enregistre les outils de création de fichiers)
 import commercial_tools  # noqa: F401  (enregistre les outils des clients et des devis)
@@ -129,14 +129,20 @@ PROMPT_WITHOUT_TOOLS = (
 
 EMPTY_REPLY = "Je n'ai pas de réponse pour le moment."
 
-client = genai.Client(
-    api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=LLM_TIMEOUT_SECONDS * 1000),
-)
-
-
 class LLMUnavailable(Exception):
     """Le fournisseur d'IA reste indisponible après les nouvelles tentatives."""
+
+
+class SendBlocked(LLMUnavailable):
+    """Envoi refusé par la passerelle (interrupteur d'urgence, autorisation manquante, niveau) : rien n'est parti.
+
+    `refusal` : l'EgressRefused d'origine (code, catégories manquantes). Jamais de bascule vers un autre
+    fournisseur après un refus : les autorisations portent sur un fournisseur précis.
+    """
+
+    def __init__(self, message="", refusal=None):
+        super().__init__(message)
+        self.refusal = refusal
 
 
 class ProviderQuotaExceeded(LLMUnavailable):
@@ -146,7 +152,7 @@ class ProviderQuotaExceeded(LLMUnavailable):
 def is_temporary(exc):
     if isinstance(exc, errors.APIError):
         return exc.code in RETRYABLE_CODES
-    return isinstance(exc, httpx.TransportError)
+    return isinstance(exc, transport.TransportError)
 
 
 def is_daily_quota(exc):
@@ -167,9 +173,9 @@ def _call_with_retry(model, contents, config):
     started = time.monotonic()
     for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
         try:
-            return client.models.generate_content(
-                model=model, contents=contents, config=config
-            )
+            return transport.gemini_generate(model, contents, config)
+        except egress.EgressRefused as exc:
+            raise SendBlocked(exc.code, exc) from exc
         except Exception as exc:
             if is_daily_quota(exc):
                 # Quota gratuit du jour épuisé : réessayer ne sert à rien (retour dans des heures).
@@ -199,6 +205,8 @@ def generate_with_retry(contents, config, model, can_switch):
         result = _call_with_retry(model, contents, config), model
         privacy.note_engine("gemini")
         return result
+    except SendBlocked:
+        raise
     except LLMUnavailable:
         if not can_switch or model != GEMINI_MODEL or not GEMINI_FALLBACK_MODEL:
             raise
@@ -274,6 +282,10 @@ def groq_post(messages, temperature=0.7, tools=None):
 
     Lève LLMUnavailable si Groq échoue. Le message peut contenir `tool_calls` quand `tools` est fourni.
     """
+    try:
+        egress.refuse_if_killed()  # avant le quota : un envoi refusé n'en consomme pas
+    except egress.EgressRefused as exc:
+        raise SendBlocked(exc.code, exc) from exc
     if not db.reserve_provider("groq", GROQ_MAX_CALLS_PER_DAY, GROQ_MAX_TOKENS_PER_DAY):
         log.warning("Plafond journalier Groq atteint")
         raise ProviderQuotaExceeded("plafond Groq atteint")
@@ -282,16 +294,11 @@ def groq_post(messages, temperature=0.7, tools=None):
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
     try:
-        response = httpx.post(
-            GROQ_URL,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json=payload,
-            timeout=GROQ_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        data = response.json()
+        data = transport.groq_post_json(GROQ_URL, GROQ_API_KEY, payload, GROQ_TIMEOUT_SECONDS)
         message = data["choices"][0]["message"]
-    except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
+    except egress.EgressRefused as exc:
+        raise SendBlocked(exc.code, exc) from exc
+    except (transport.HTTPError, ValueError, KeyError, IndexError) as exc:
         # On ne journalise jamais les en-têtes : ils contiennent la clé API.
         status = getattr(getattr(exc, "response", None), "status_code", None)
         log.error("Secours Groq en échec (%s, statut=%s)", type(exc).__name__, status)
@@ -372,7 +379,7 @@ def groq_chat(user_id, text, role="tester", chat_id=None, private=False):
     for round_index in range(GROQ_MAX_TOOL_ROUNDS):
         try:
             message, tokens = groq_post(messages, tools=specs)
-        except ProviderQuotaExceeded:
+        except (ProviderQuotaExceeded, SendBlocked):
             raise
         except LLMUnavailable:
             if round_index != 0:
@@ -433,6 +440,8 @@ def complete(role, system, prompt):
     contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
     try:
         response, _ = generate_with_retry(contents, config, GEMINI_MODEL, can_switch=True)
+    except SendBlocked:
+        raise
     except LLMUnavailable:
         if not GROQ_API_KEY:
             raise
@@ -505,23 +514,35 @@ def shorten(text):
     return f"{text[:half]} […] {text[-half:]}"
 
 
-def useful_history(user_id, limit, chat_id=None, private=False):
+def useful_history(user_id, limit, chat_id=None, private=False, provider="gemini"):
     """Derniers échanges utiles : sans réponse vide, chaque message raccourci.
 
     En mode privé, le contexte vient de la mémoire temporaire ; sinon de la conversation
     indiquée (par défaut la conversation active).
     """
+    return [
+        (shorten(db.with_attachment_note(u, a)), shorten(b))
+        for u, b, a in _gated_rows(user_id, limit, chat_id, private, provider) if b != EMPTY_REPLY
+    ]
+
+
+def _gated_rows(user_id, limit, chat_id, private, provider):
+    """Échanges anciens prêts à partir vers `provider`, ceux qui ne sont pas couverts étant masqués (C3).
+
+    Mode privé : chaque échange porte ses étiquettes (comme une conversation normale) ; ceux d'avant la migration 023
+    n'en ont pas (provenance inconnue, sensibles partout). Même masquage que le reste."""
     if private:
-        rows = db.load_private_history(user_id, limit)
+        rows = [(u, b, [], c) for u, b, c in db.load_private_rows(user_id, limit)]
+        resolved = chat_id
     else:
-        rows = db.load_history(user_id, limit, chat_id)
-    return [(shorten(u), shorten(b)) for u, b in rows if b != EMPTY_REPLY]
+        rows, resolved = db.load_history_rows(user_id, limit, chat_id)
+    return [(u, b, a) for u, b, a, _ in history_gate.apply(rows, provider, resolved)]
 
 
 FILES_GONE = "[Fichiers joints à ce message : {names}. Leur contenu n'est plus visible : demande à l'utilisateur de le renvoyer si besoin.]"
 
 
-def history_turns(user_id, limit, chat_id=None, private=False, can_see=True, chars=None, blobs=None):
+def history_turns(user_id, limit, chat_id=None, private=False, can_see=True, chars=None, blobs=None, provider="gemini"):
     """Derniers échanges : [(message, réponse, fichiers revus ou None)].
 
     Les fichiers des FILE_MEMORY_TURNS derniers échanges sont relus (les plus récents d'abord, dans la limite
@@ -531,8 +552,8 @@ def history_turns(user_id, limit, chat_id=None, private=False, can_see=True, cha
     chars = FILE_MEMORY_CHARS if chars is None else chars
     blobs = FILE_MEMORY_BLOBS if blobs is None else blobs
     if private:
-        return [(shorten(u), shorten(b), None) for u, b in db.load_private_history(user_id, limit) if b != EMPTY_REPLY]
-    rows = [r for r in db.load_history(user_id, limit, chat_id, with_files=True) if r[1] != EMPTY_REPLY]
+        return [(shorten(u), shorten(b), None) for u, b, _ in _gated_rows(user_id, limit, chat_id, True, provider) if b != EMPTY_REPLY]
+    rows = [r for r in _gated_rows(user_id, limit, chat_id, False, provider) if r[1] != EMPTY_REPLY]
     seen = {}
     room_chars, room_blobs = chars, blobs
     for index in range(len(rows) - 1, -1, -1):
@@ -575,7 +596,8 @@ def groq_history(user_id, chat_id=None, private=False):
     """Historique pour Groq : texte seul, avec le texte des fichiers récents (petit budget, quota serré)."""
     pairs = []
     for user_message, bot_reply, seen in history_turns(
-        user_id, GROQ_HISTORY_LIMIT, chat_id, private, can_see=False, chars=GROQ_FILE_MEMORY_CHARS, blobs=0
+        user_id, GROQ_HISTORY_LIMIT, chat_id, private, can_see=False, chars=GROQ_FILE_MEMORY_CHARS, blobs=0,
+        provider="groq",
     ):
         if seen:
             extra = files.render_text(seen.items, [])
@@ -665,6 +687,8 @@ def chat(user_id, text, role="owner", chat_id=None, private=False, attachments=N
             response, model = generate_with_retry(
                 contents, config, model, can_switch=(round_index == 0)
             )
+        except SendBlocked:
+            raise
         except LLMUnavailable:
             # Secours Groq possible seulement au premier tour (pas d'outil en cours).
             if round_index != 0 or not GROQ_API_KEY:

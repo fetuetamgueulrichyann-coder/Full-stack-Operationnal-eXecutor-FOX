@@ -34,6 +34,7 @@ def client(app_module, owner, seen, monkeypatch):
     monkeypatch.setattr(app_module, "OWNER_MAX_CALLS_PER_DAY", 1000)
     monkeypatch.setattr(app_module, "OWNER_MAX_TOKENS_PER_DAY", 10**9)
     monkeypatch.setattr(app_module, "_last_purge", 0.0)
+    monkeypatch.setattr(app_module, "_purge_retry_at", 0.0)  # un échec d'un test précédent ne doit pas retarder celui-ci
     return app_module.app.test_client()
 
 

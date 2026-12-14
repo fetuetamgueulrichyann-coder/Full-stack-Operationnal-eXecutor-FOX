@@ -137,7 +137,7 @@ def gemini_ok(agent, helpers, monkeypatch):
         used.append(model)
         return helpers.response("Réponse de test")
 
-    monkeypatch.setattr(agent.client.models, "generate_content", fake)
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", fake)
     return used
 
 
@@ -176,6 +176,6 @@ def test_outil_non_autorise_demande_par_le_modele_est_refuse_et_journalise(
 def gemini_script(agent, monkeypatch):
     queue = []
     monkeypatch.setattr(
-        agent.client.models, "generate_content", lambda model, contents, config: queue.pop(0)
+        agent.transport.client.models, "generate_content", lambda model, contents, config: queue.pop(0)
     )
     return queue

@@ -235,7 +235,8 @@ def test_purge_supprime_aussi_le_contexte_prive_expire(db):
             "UPDATE private_context SET created_at = now() - interval '2 hours' "
             "WHERE user_message = 'vieux'"
         )
-    assert db.purge_history(0, 0)["private"] == 1
+    assert db.purge_private_context() == 1
+    assert "private" not in db.purge_history(0, 0)  # plus mélangée à la purge des conversations
     assert count(db, "SELECT count(*) FROM private_context") == 1
 
 

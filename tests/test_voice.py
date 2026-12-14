@@ -4,6 +4,7 @@ import io
 import json
 import struct
 import urllib.error
+import urllib.request
 
 import pytest
 
@@ -35,7 +36,7 @@ def gemini(monkeypatch):
         calls.append(json.loads(req.data.decode()))
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     speech.reset()
     monkeypatch.delenv("VOICE_ENABLED", raising=False)
@@ -78,7 +79,7 @@ def test_synthese_enveloppe_le_son_brut(gemini):
 
 def test_synthese_garde_un_wav_deja_complet(monkeypatch, gemini):
     wav = speech.wav_from_pcm(PCM)
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: reply(wav))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: reply(wav))
     assert speech.synthesize("Bonjour") == wav
 
 
@@ -92,7 +93,7 @@ def test_seconde_ecriture_de_la_voix_si_400(monkeypatch, gemini):
             raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, None)
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
     assert "prebuiltVoiceConfig" in seen[0]["voiceConfig"] and seen[1]["voiceConfig"] == {"voice": "Kore"}
 
@@ -102,7 +103,7 @@ def test_autres_erreurs_http_sans_nouvel_essai(monkeypatch, gemini, code):
     def fake(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, code, "no", {}, None)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
     assert exc.value.code == "upstream_error"
@@ -112,10 +113,10 @@ def test_reseau_coupe_et_reponse_vide(monkeypatch, gemini):
     def down(req, timeout=None):
         raise urllib.error.URLError("down")
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", down)
+    monkeypatch.setattr(urllib.request, "urlopen", down)
     with pytest.raises(speech.SpeechError):
         speech.synthesize("Bonjour")
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(b'{"candidates": []}'))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(b'{"candidates": []}'))
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
     assert exc.value.code == "empty_audio"
@@ -125,7 +126,7 @@ def test_voix_et_modele_configurables(monkeypatch, gemini):
     monkeypatch.setenv("VOICE_NAME", "Puck")
     monkeypatch.setenv("VOICE_MODEL", "mon-modele")
     seen = []
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: (seen.append((req.full_url, json.loads(req.data.decode()))), reply())[1])
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (seen.append((req.full_url, json.loads(req.data.decode()))), reply())[1])
     speech.synthesize("Bonjour")
     assert "models/mon-modele:" in seen[0][0]
     assert seen[0][1]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
@@ -133,7 +134,7 @@ def test_voix_et_modele_configurables(monkeypatch, gemini):
 
 def test_la_cle_n_est_jamais_dans_l_adresse(gemini, monkeypatch):
     urls = []
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: (urls.append(req.full_url), reply())[1])
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (urls.append(req.full_url), reply())[1])
     speech.synthesize("Bonjour")
     assert "test-key" not in urls[0]
 
@@ -186,7 +187,7 @@ def test_un_echec_rend_les_caracteres(client, gemini, monkeypatch):
     def down(req, timeout=None):
         raise urllib.error.URLError("down")
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", down)
+    monkeypatch.setattr(urllib.request, "urlopen", down)
     r = call(client, "POST", "/voice/speak", text="Bonjour Yann")
     assert r.status_code == 502 and r.get_json()["code"] == "voice_unavailable"
     assert call(client, "GET", "/voice/config").get_json()["used"] == 0
@@ -208,7 +209,7 @@ def test_modele_absent_on_essaie_le_suivant(monkeypatch, gemini):
             raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
     assert "gemini-3.1-flash-tts-preview" in urls[0] and "gemini-2.5-flash-preview-tts" in urls[1]
@@ -221,7 +222,7 @@ def test_modele_choisi_a_la_main_n_est_pas_remplace(monkeypatch, gemini):
         urls.append(req.full_url)
         raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.setenv("VOICE_MODEL", "mon-modele")
     with pytest.raises(speech.SpeechError):
         speech.synthesize("Bonjour")
@@ -232,7 +233,7 @@ def test_tous_les_modeles_absents(monkeypatch, gemini):
     def fake(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
@@ -253,7 +254,7 @@ def test_quota_epuise_on_passe_au_modele_suivant_et_on_le_met_de_cote(monkeypatc
             raise urllib.error.HTTPError(req.full_url, 429, "quota", {}, None)
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
     assert models_in(urls) == ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"]
@@ -264,7 +265,7 @@ def test_quota_epuise_on_passe_au_modele_suivant_et_on_le_met_de_cote(monkeypatc
 
 def test_pause_terminee_le_modele_est_retente(monkeypatch, gemini):
     urls = []
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: (urls.append(req.full_url), reply())[1])
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (urls.append(req.full_url), reply())[1])
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     speech._cool("gemini-3.1-flash-tts-preview", 60)
     speech.synthesize("Bonjour")
@@ -282,7 +283,7 @@ def test_panne_du_modele_on_passe_au_suivant(monkeypatch, gemini, status):
             raise urllib.error.HTTPError(req.full_url, status, "down", {}, None)
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
 
@@ -291,7 +292,7 @@ def test_tous_les_modeles_satures(monkeypatch, gemini):
     def fake(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 429, "quota", {}, None)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
@@ -302,7 +303,7 @@ def test_route_voix_saturee(client, gemini, monkeypatch):
     def fake(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 429, "quota", {}, None)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     r = call(client, "POST", "/voice/speak", text="Bonjour Yann")
     assert r.status_code == 429 and r.get_json()["code"] == "voice_busy"
@@ -316,7 +317,7 @@ def test_modele_choisi_a_la_main_en_quota_ne_change_pas(monkeypatch, gemini):
         urls.append(req.full_url)
         raise urllib.error.HTTPError(req.full_url, 429, "quota", {}, None)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.setenv("VOICE_MODEL", "mon-modele")
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
@@ -374,7 +375,7 @@ def both(monkeypatch, gemini):
         seen.append(("gemini", req))
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     return seen, behaviour
 
 
@@ -485,7 +486,7 @@ def test_tous_satures_le_code_est_busy(both, monkeypatch):
     def tout_en_429(req, timeout=None):
         raise http_error(req.full_url, 429)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", tout_en_429)
+    monkeypatch.setattr(urllib.request, "urlopen", tout_en_429)
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize_audio("Bonjour")
     assert exc.value.code == "busy"
@@ -585,7 +586,7 @@ def empty_reply(finish="OTHER", text=None):
 def test_reponse_vide_un_nouvel_essai_reussit(monkeypatch, gemini):
     answers = iter([empty_reply(), reply()])
     urls = []
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: (urls.append(req.full_url), next(answers))[1])
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (urls.append(req.full_url), next(answers))[1])
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
     assert models_in(urls) == ["gemini-3.1-flash-tts-preview"] * 2
@@ -598,14 +599,14 @@ def test_reponse_vide_deux_fois_on_passe_au_modele_suivant(monkeypatch, gemini):
         urls.append(req.full_url)
         return reply() if "gemini-2.5-flash-preview-tts" in req.full_url else empty_reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
     assert models_in(urls) == ["gemini-3.1-flash-tts-preview"] * 2 + ["gemini-2.5-flash-preview-tts"]
 
 
 def test_tout_est_vide_le_message_dit_pourquoi(monkeypatch, gemini):
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: empty_reply("OTHER", "Je ne peux pas lire cela"))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: empty_reply("OTHER", "Je ne peux pas lire cela"))
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
@@ -615,7 +616,7 @@ def test_tout_est_vide_le_message_dit_pourquoi(monkeypatch, gemini):
 
 
 def test_texte_refuse_par_google(monkeypatch, gemini):
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(b'{"promptFeedback": {"blockReason": "SAFETY"}}'))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(b'{"promptFeedback": {"blockReason": "SAFETY"}}'))
     monkeypatch.setenv("VOICE_MODEL", "mon-modele")
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
@@ -624,7 +625,7 @@ def test_texte_refuse_par_google(monkeypatch, gemini):
 
 def test_ecriture_inline_data_en_serpent_acceptee(monkeypatch, gemini):
     data = {"candidates": [{"content": {"parts": [{"inline_data": {"data": base64.b64encode(PCM).decode()}}]}}]}
-    monkeypatch.setattr(speech.urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(json.dumps(data).encode()))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(json.dumps(data).encode()))
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
 
 
@@ -633,7 +634,7 @@ def test_message_d_erreur_de_google_sans_la_cle(monkeypatch, gemini):
         body = io.BytesIO(json.dumps({"error": {"message": "API key not valid. Please pass a valid API key."}}).encode())
         raise urllib.error.HTTPError(req.full_url, 403, "no", {}, body)
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.setenv("VOICE_MODEL", "mon-modele")
     with pytest.raises(speech.SpeechError) as exc:
         speech.synthesize("Bonjour")
@@ -650,7 +651,7 @@ def test_requete_refusee_400_modele_suivant(monkeypatch, gemini):
             raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, None)
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
     assert models_in(urls)[-1] == "gemini-2.5-flash-preview-tts"
@@ -662,7 +663,7 @@ def test_delai_depasse_modele_suivant(monkeypatch, gemini):
             raise TimeoutError("lent")
         return reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
 
@@ -671,7 +672,7 @@ def test_reponse_non_json_modele_suivant(monkeypatch, gemini):
     def fake(req, timeout=None):
         return FakeResponse(b"<html>oups</html>") if "gemini-3.1" in req.full_url else reply()
 
-    monkeypatch.setattr(speech.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
     monkeypatch.delenv("VOICE_MODEL", raising=False)
     assert speech.synthesize("Bonjour")[:4] == b"RIFF"
 

@@ -8,7 +8,7 @@ from test_files import JPEG, seen, send, upload  # noqa: F401
 @pytest.fixture
 def gemini(agent, monkeypatch):
     queue = []
-    monkeypatch.setattr(agent.client.models, "generate_content", lambda model, contents, config: queue.pop(0))
+    monkeypatch.setattr(agent.transport.client.models, "generate_content", lambda model, contents, config: queue.pop(0))
     return queue
 
 
@@ -123,7 +123,7 @@ def test_le_secours_groq_est_note_comme_moteur(client, db, agent, monkeypatch):
         def json(self):
             return {"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 5}}
 
-    monkeypatch.setattr(agent.httpx, "post", lambda *a, **k: Response())
+    monkeypatch.setattr(agent.transport.httpx, "post", lambda *a, **k: Response())
     monkeypatch.setattr(agent.db, "reserve_provider", lambda *a, **k: True)
     tokens = privacy.begin()
     try:

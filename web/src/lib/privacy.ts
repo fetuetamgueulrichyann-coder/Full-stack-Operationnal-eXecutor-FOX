@@ -3,9 +3,9 @@ import { api } from "../api/client";
 import { describeError } from "../api/errors";
 import type { PrivacyInfo, PrivacySettings } from "../api/types";
 
-/** Texte montré tant que le serveur n'a pas répondu : il reste vrai tant que la phase 1c n'est pas livrée. */
+/** Texte montré tant que le serveur n'a pas répondu : il reste vrai tant que l'application des niveaux n'est pas activée (phase 1d). */
 export const FALLBACK_NOTICE =
-  "Les niveaux sont enregistrés mais pas encore appliqués. Pour l'instant, FOX envoie vos messages à son fournisseur d'IA comme avant, quel que soit le niveau. L'application arrive avec la phase 1c.";
+  "Les niveaux sont enregistrés mais pas encore appliqués. Pour l'instant, FOX envoie vos messages à son fournisseur d'IA comme avant, quel que soit le niveau. L'application arrive avec la phase 1d.";
 
 export type SaveField = "level" | "preferred_provider" | "notification_detail" | "consent";
 export type Changes = Partial<Pick<PrivacySettings, "level" | "preferred_provider" | "notification_detail">>;

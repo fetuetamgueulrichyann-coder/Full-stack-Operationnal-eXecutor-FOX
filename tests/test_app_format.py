@@ -101,6 +101,6 @@ def test_le_prompt_du_secours_groq_contient_le_meme_style(agent, monkeypatch):
         seen["messages"] = json["messages"]
         return Reply()
 
-    monkeypatch.setattr(agent.httpx, "post", fake_post)
+    monkeypatch.setattr(agent.transport.httpx, "post", fake_post)
     agent.groq_reply(1, "Bonjour")
     assert "LaTeX" in seen["messages"][0]["content"]

@@ -88,6 +88,10 @@ docker compose up -d orchestrator push_worker
 La clé privée VAPID est un secret au même titre que `FOX_SERVICE_TOKEN` : ne la partage pas, ne la commite pas.
 Les notifications exigent HTTPS (ou `localhost`). Ensuite, chaque utilisateur les active dans Réglages, sur chaque appareil.
 
+**`push_worker` sert aussi à la confidentialité** : même sans clés VAPID, il supprime les messages retenus expirés et le contexte
+du mode privé expiré. Laisse-le démarré (`restart: unless-stopped`). Un arrêt manuel (`docker compose stop push_worker`) n'est pas
+relancé automatiquement ; l'orchestrateur prend alors le relais via son healthcheck (`GET /health`).
+
 ## 6. Mises à jour
 
 ```bash

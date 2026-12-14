@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE, getCsrfToken } from "../api/client";
+import type { DataCategory, GrantRequest } from "../api/types";
 
 export type VoiceState = "idle" | "loading" | "playing";
 
@@ -8,7 +9,19 @@ const MESSAGES: Record<string, string> = {
   voice_busy: "La voix est saturée pour le moment. Réessayez dans une minute.",
   voice_disabled: "La voix est désactivée sur ce serveur.",
   voice_unavailable: "La voix est indisponible pour le moment. Réessayez dans un instant.",
+  privacy_blocked: "Votre niveau de confidentialité n'autorise pas l'envoi de ce texte à un service de voix : rien n'a été envoyé. Vous pouvez changer de niveau dans Confidentialité.",
+  provider_unavailable: "La lecture à voix haute n'est pas disponible pour ce compte : rien n'a été envoyé.",
+  operation_text_changed: "Cette autorisation avait été donnée pour un autre texte : rien n'a été envoyé. Appuyez de nouveau sur « Écouter ».",
+  resume_in_progress: "Une lecture est déjà en cours pour ce texte. Patientez un instant.",
 };
+
+/** La voix demande une autorisation avant d'envoyer le texte à un service de synthèse (409 grant_required). */
+export class VoiceGrantRequired extends Error {
+  constructor(public request: GrantRequest) {
+    super("Votre autorisation est nécessaire pour lire cette réponse à voix haute.");
+    this.name = "VoiceGrantRequired";
+  }
+}
 
 /**
  * Coupe un texte en deux morceaux au plus : la première phrase (lue vite, pendant que la suite se prépare),
@@ -62,10 +75,23 @@ export async function fetchSpeech(text: string, signal?: AbortSignal, voice?: st
   }
   if (!response.ok) {
     let code = "";
+    let data: Record<string, unknown> = {};
     try {
-      code = ((await response.json()) as { code?: string }).code ?? "";
+      data = (await response.json()) as Record<string, unknown>;
+      code = typeof data.code === "string" ? data.code : "";
     } catch {
       code = "";
+    }
+    if (code === "grant_required" && typeof data.provider === "string" && Array.isArray(data.missing)) {
+      throw new VoiceGrantRequired({
+        provider: data.provider,
+        missing: data.missing.filter((c): c is DataCategory => typeof c === "string"),
+        operation_id: typeof data.operation_id === "string" ? data.operation_id : "",
+        chat_id: typeof data.chat_id === "number" ? data.chat_id : null,
+        resumable: false,
+        contentKept: false,
+        message: typeof data.error === "string" ? data.error : "",
+      });
     }
     throw new Error(MESSAGES[code] ?? "La voix a échoué. Réessayez.");
   }
@@ -157,6 +183,7 @@ export function useVoice(speed = 1) {
   speedRef.current = speed;
   const [state, setState] = useState<VoiceState>("idle");
   const [problem, setProblem] = useState<string | null>(null);
+  const [grantRequest, setGrantRequest] = useState<GrantRequest | null>(null);
   const levelRef = useRef(0);
   const toneRef = useRef(0.5);
   const beatRef = useRef(0);
@@ -260,6 +287,7 @@ export function useVoice(speed = 1) {
     async (text: string, voice?: string): Promise<boolean> => {
       cleanup();
       setProblem(null);
+      setGrantRequest(null);
       const chunks = splitSpeech(text);
       if (chunks.length === 0) return false;
       setState("loading");
@@ -281,7 +309,10 @@ export function useVoice(speed = 1) {
         setState("idle");
         return true;
       } catch (error) {
-        if (!(error instanceof DOMException && error.name === "AbortError")) {
+        if (error instanceof VoiceGrantRequired) {
+          setGrantRequest(error.request);
+          setState("idle");
+        } else if (!(error instanceof DOMException && error.name === "AbortError")) {
           setProblem(error instanceof Error ? error.message : "La voix a échoué. Réessayez.");
           setState("idle");
         }
@@ -291,5 +322,5 @@ export function useVoice(speed = 1) {
     [cleanup, playBlob],
   );
 
-  return { state, problem, play, stop: cleanup, levelRef, toneRef, beatRef };
+  return { state, problem, grantRequest, clearGrantRequest: () => setGrantRequest(null), play, stop: cleanup, levelRef, toneRef, beatRef };
 }

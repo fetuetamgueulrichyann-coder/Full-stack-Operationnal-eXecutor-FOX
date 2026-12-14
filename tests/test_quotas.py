@@ -80,7 +80,7 @@ def groq(agent, monkeypatch):
         state.calls += 1
         return Reply()
 
-    monkeypatch.setattr(agent.httpx, "post", fake_post)
+    monkeypatch.setattr(agent.transport.httpx, "post", fake_post)
     monkeypatch.setattr(agent, "GROQ_API_KEY", "cle-groq-de-test")
     return state
 
